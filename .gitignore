@@ -21,6 +21,7 @@ handover-review/supplement/
 **/config/local.json
 **/data/
 **/data-mcp/
+**/harness-runs/
 **/*.egg-info/
 **/.pytest_cache/
 .DS_Store

@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from optics_graph import mcp_evidence, mcp_runs
+from optics_graph.harness.mcp_server import build_server as build_harness
 
 PROJ = Path(__file__).resolve().parents[1]
 
@@ -32,21 +33,23 @@ GRAMMAR = {"distance", "angle", "coordinate", "yaw", "parameter", "count", "conn
            "abs", "sqrt", "sin", "cos"}
 # Runtime paths that need not exist in a fresh checkout (gitignored data and keys, placeholders).
 RUNTIME_PATHS = {"data/", "data-mcp/", "config/local.json", "PROJ", "PROJ/", ".venv/bin/python", ".venv"}
-SERVERS = {"optics-evidence", "optics-runs"}
+SERVERS = {"optics-evidence", "optics-runs", "optics-harness"}
 
 
 @pytest.fixture(scope="module")
 def tools(tmp_path_factory):
     data = tmp_path_factory.mktemp("conformance")
     found = {}
-    for server in (mcp_evidence.build_server(data), mcp_runs.build_server(data)):
+    for server in (mcp_evidence.build_server(data), mcp_runs.build_server(data), build_harness(data)):
         for registered in server._tool_manager.list_tools():
             found[registered.name] = {"server": server.name, "params": set(registered.parameters.get("properties", {}))}
     return found
 
 
 def source_text():
-    parts = [p.read_text("utf-8") for p in sorted((PROJ / "optics_graph").glob("*.py"))]
+    files = sorted((PROJ / "optics_graph").glob("*.py"))
+    files += sorted((PROJ / "optics_graph" / "harness").glob("*.py"))
+    parts = [p.read_text("utf-8") for p in files]
     parts.append((PROJ / "tests" / "agent_canned.py").read_text("utf-8"))
     return "\n".join(parts)
 
@@ -207,12 +210,14 @@ def test_decider_label_format_in_the_skills_is_accepted_by_the_server():
     assert "ctx=" not in text and ";ctx" not in text  # ';' and '=' are rejected by the server's label pattern
 
 
-def test_skill_and_agent_names_referenced_exist():
+def test_skill_and_agent_names_referenced_exist(tools):
     skills = {p.name for p in SKILLS.iterdir() if p.is_dir()}
     agents = {p.stem for p in (ROOT / ".claude" / "agents").glob("*.md")} | {
         p.stem for p in (ROOT / ".codex" / "agents").glob("*.toml")}
     for label, text in docs():
         for token in backticked(text):
+            if token in tools:
+                continue
             if re.fullmatch(r"optics[-_][a-z_-]+", token) and not token.startswith("optics_graph"):
                 assert token in skills | agents | SERVERS, f"{label}: `{token}` is not a skill, agent or server"
 
@@ -293,6 +298,7 @@ def test_codex_config_parses_and_mirrors_mcp_json():
         assert data_dir.parent == PROJ.resolve() or data_dir.parent.resolve() == PROJ.resolve()
     assert config["optics-evidence"]["default_tools_approval_mode"] == "approve"
     assert config["optics-runs"]["default_tools_approval_mode"] == "prompt"
+    assert config["optics-harness"]["default_tools_approval_mode"] == "prompt"
 
 
 def test_print_codex_config_regenerates_the_committed_config():

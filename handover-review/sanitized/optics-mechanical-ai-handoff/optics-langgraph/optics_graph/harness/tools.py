@@ -1,0 +1,552 @@
+"""Thin adapters over the existing synthetic workbench. No second optical model lives here."""
+
+from __future__ import annotations
+
+import math
+from copy import deepcopy
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from ..algorithm_experiment import ExperimentDefinition, build_experiment, verify_experiment, verify_target
+from ..algorithm_sim import (
+    ANGLE_LIMIT,
+    POSITION_LIMIT,
+    SCHEMA,
+    SOURCE,
+    AlgorithmOptions,
+    AlgorithmPlan,
+    AlgorithmServices,
+    angle_delta,
+    evaluate,
+    poses,
+)
+from ..design_agent import Design, Intent, check_design
+from ..experiments import catalog, is_registered, load_experiment, validate_registered_layout
+from ..contracts import validate_layout
+from ..optical_tests import TestSuite, evaluate_suite
+from ..sim_io import decode_json, read_bytes
+from ..team_artifacts import digest, encode
+from .errors import HarnessError
+
+
+class ServiceFault(Exception):
+    def __init__(self, code, message, target=None, details=None):
+        super().__init__(message)
+        self.code = code
+        self.target = target
+        self.details = details
+
+
+def reject_bad_json(value, path="args") -> None:
+    if value is None or isinstance(value, str):
+        return
+    if isinstance(value, bool):
+        return
+    if isinstance(value, int):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise HarnessError("JSON_REJECTED", f"Non-finite number in {path}")
+        return
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            reject_bad_json(item, f"{path}[{index}]")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise HarnessError("JSON_REJECTED", "JSON object keys must be strings")
+            reject_bad_json(item, f"{path}.{key}")
+        return
+    raise HarnessError("JSON_REJECTED", f"Unsupported JSON value in {path}")
+
+
+# Same allow-list as mcp_runs.ALLOWED_OPTIONS. initial_* would let an agent erase the seeded error.
+ALLOWED_OPTIONS = {"delay_s": (0.0, 2.0), "position_response": (0.0, 1.0), "angle_response": (0.0, 1.0)}
+
+
+def parse_options(raw) -> dict:
+    if raw is None:
+        raw = {}
+    reject_bad_json(raw, "algorithm_options")
+    if not isinstance(raw, dict):
+        raise HarnessError("OPTIONS_REJECTED", "algorithm_options must be an object")
+    unknown = sorted(set(raw) - set(ALLOWED_OPTIONS))
+    if unknown:
+        raise HarnessError(
+            "OPTIONS_REJECTED",
+            f"algorithm_options keys not allowed: {unknown}; allowed: {sorted(ALLOWED_OPTIONS)}",
+        )
+    cleaned = {"delay_s": 0.0}
+    for key, value in raw.items():
+        lo, hi = ALLOWED_OPTIONS[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not lo <= value <= hi:
+            raise HarnessError("OPTIONS_REJECTED", f"{key} must be a number in [{lo}, {hi}]")
+        cleaned[key] = float(value)
+    try:
+        return AlgorithmOptions.model_validate(cleaned).model_dump()
+    except ValidationError as exc:
+        raise HarnessError("OPTIONS_REJECTED", "algorithm_options rejected", issues=_issues(exc)) from exc
+
+
+def repair_limits(experiment: dict) -> dict:
+    limits = experiment.get("execution_limits")
+    if not isinstance(limits, dict):
+        return {"position_m": POSITION_LIMIT, "angle_rad": ANGLE_LIMIT}
+    return {"position_m": float(limits["position_m"]), "angle_rad": float(limits["angle_rad"])}
+
+
+def seed_world(layout: dict, options: dict) -> dict:
+    current = poses(layout)
+    movable = [item["object_id"] for item in layout["components"] if item["movable"]]
+    part = "L25" if "L25" in movable else (movable[0] if movable else None)
+    if part:
+        current[part]["position_m"][0] += options["initial_position_error_m"]
+        current[part]["yaw_rad"] += options["initial_angle_error_rad"]
+    return {
+        "current": current,
+        "initial": deepcopy(current),
+        "revision": 0,
+        "source": SOURCE,
+        "seeded_object_id": part,
+    }
+
+
+def observation_of(world: dict) -> dict:
+    return {
+        "schema_version": "algorithm-observation/v1",
+        "source": SOURCE,
+        "frame_id": "optical_table",
+        "world_revision": world["revision"],
+        "observations": deepcopy(world["current"]),
+        "camera_measured": False,
+    }
+
+
+def fault_rows(current: dict, layout: dict, limits: dict) -> tuple[dict, list[dict]]:
+    target = poses(layout)
+    report = evaluate(current, target, limits)
+    rows = []
+    for object_id in target:
+        position = report["position_errors_m"][object_id]
+        angle = report["angle_errors_rad"][object_id]
+        if position > limits["position_m"] or angle > limits["angle_rad"]:
+            rows.append({
+                "object_id": object_id,
+                "position_error_m": position,
+                "angle_error_rad": angle,
+                "position_over": position > limits["position_m"],
+                "angle_over": angle > limits["angle_rad"],
+            })
+    return report, rows
+
+
+def violation_hash(payload: dict) -> str:
+    return digest(encode(payload))
+
+
+def load_request(request: str, profile_id: str = "auto"):
+    if not isinstance(request, str) or not request.strip():
+        raise HarnessError("REQUEST_INVALID", "The experiment request cannot be empty")
+    if not isinstance(profile_id, str) or not profile_id:
+        raise HarnessError("PROFILE_UNKNOWN", "profile_id is invalid")
+    known = catalog()
+    if profile_id != "auto" and profile_id not in known:
+        raise HarnessError("PROFILE_UNKNOWN", f"Unknown profile_id {profile_id}")
+    try:
+        selected, scene, layout, spec = build_experiment(request)
+    except (ValueError, ValidationError) as exc:
+        raise HarnessError("EXPERIMENT_REJECTED", str(exc)) from exc
+    if profile_id != "auto" and selected != profile_id:
+        raise HarnessError(
+            "PROFILE_MISMATCH",
+            f"The request resolves to {selected}, not {profile_id}",
+            resolved_profile_id=selected,
+        )
+    return selected, scene, layout, spec
+
+
+def inventory(profile_id: str | None = None) -> dict:
+    known = catalog()
+    if profile_id in (None, "auto"):
+        keys = list(known)
+    elif profile_id not in known:
+        raise HarnessError("PROFILE_UNKNOWN", f"Unknown profile_id {profile_id}")
+    else:
+        keys = [profile_id]
+    profiles = []
+    for key in keys:
+        scene, layout = load_experiment(key)
+        profiles.append({
+            "profile_id": key,
+            "title": known[key]["title"],
+            "count": known[key]["count"],
+            "aliases": list(known[key]["aliases"]),
+            "scene_revision": scene.get("scene_revision"),
+            "workspace_polygon_m": scene.get("workspace_polygon_m"),
+            "minimum_clearance_m": scene.get("minimum_clearance_m"),
+            "components": [
+                {"object_id": item["object_id"], "movable": bool(item["movable"])}
+                for item in layout["components"]
+            ],
+            "registered_design_tolerance": deepcopy(layout.get("tolerance")),
+        })
+    return {
+        "ok": True,
+        "profiles": profiles,
+        "enforced_repair_limits": {"position_m": POSITION_LIMIT, "angle_rad": ANGLE_LIMIT},
+        "tolerances_are_server_owned": True,
+        "source": SOURCE,
+        "physical_verified": False,
+        "camera_measured": False,
+        "motions_sent": 0,
+    }
+
+
+def _issues(exc: ValidationError) -> list[dict]:
+    return [{"code": "SCHEMA", "message": error["msg"], "loc": list(error["loc"])} for error in exc.errors()]
+
+
+def structural_design(intent, design) -> tuple[dict, dict, list[str]]:
+    reject_bad_json(intent, "intent")
+    reject_bad_json(design, "design")
+    try:
+        parsed_intent = Intent.model_validate(intent).model_dump()
+        parsed_design = Design.model_validate(design).model_dump()
+    except ValidationError as exc:
+        raise HarnessError("DESIGN_INVALID", "Intent or Design schema rejected", issues=_issues(exc)) from exc
+    return parsed_intent, parsed_design, check_design(parsed_intent, parsed_design)
+
+
+def assert_tolerances(intent: dict, limits: dict) -> None:
+    for field, key in (("position_tolerance_m", "position_m"), ("angle_tolerance_rad", "angle_rad")):
+        value = intent.get(field)
+        if value is not None and value > limits[key]:
+            raise HarnessError(
+                "TOLERANCE_LOOSENED",
+                "Tolerances are server-owned and cannot be loosened",
+                field=field,
+                limit=limits[key],
+                requested=value,
+            )
+
+
+def layout_report(layout: dict, scene: dict, experiment: dict) -> dict:
+    try:
+        verify_experiment(experiment, experiment["request"])
+        verify_target(experiment, layout)
+    except ValueError as exc:
+        return {"passed": False, "issues": [{"code": "TARGET_MISMATCH", "message": str(exc)}]}
+    if experiment.get("source") == "registered_reference" and is_registered(scene):
+        return validate_registered_layout(layout, scene, {})
+    if experiment.get("source") == "registered_reference":
+        return validate_layout(layout, scene, {})
+    return {"passed": True, "issues": [], "kind": "experiment_target"}
+
+
+def assert_layout_not_looser(candidate: dict, reference: dict) -> None:
+    tolerance = candidate.get("tolerance") if isinstance(candidate, dict) else None
+    reference_tolerance = reference.get("tolerance") if isinstance(reference, dict) else None
+    if not isinstance(tolerance, dict) or not isinstance(reference_tolerance, dict):
+        raise HarnessError("DESIGN_REJECTED", "target_layout tolerance is missing or not an object")
+    for key in ("position_m", "angle_rad"):
+        requested = tolerance.get(key)
+        limit = reference_tolerance.get(key)
+        if isinstance(requested, bool) or not isinstance(requested, (int, float)) or not math.isfinite(requested):
+            raise HarnessError("DESIGN_REJECTED", "target_layout tolerance must be a finite number", field=key)
+        if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit):
+            raise HarnessError("DESIGN_REJECTED", "stored tolerance is not a finite number", field=key)
+        if requested > limit:
+            raise HarnessError(
+                "TOLERANCE_LOOSENED",
+                "A target layout cannot loosen the stored tolerance",
+                field=key,
+                limit=limit,
+                requested=requested,
+            )
+
+
+def assert_design_matches_layout(design: dict, layout: dict) -> None:
+    """The analytic design must be this run's target layout, not an unrelated toy that happens to pass."""
+    components = design.get("components") if isinstance(design, dict) else None
+    layout_components = layout.get("components") if isinstance(layout, dict) else None
+    if not isinstance(components, list) or not isinstance(layout_components, list):
+        raise HarnessError("DESIGN_TARGET_MISMATCH", "design components do not match the run layout")
+    layout_by_id = {}
+    for item in layout_components:
+        if not isinstance(item, dict) or not isinstance(item.get("object_id"), str):
+            raise HarnessError("DESIGN_TARGET_MISMATCH", "run layout components are malformed")
+        layout_by_id[item["object_id"]] = item
+    design_by_id = {}
+    for item in components:
+        if not isinstance(item, dict) or not isinstance(item.get("object_id"), str):
+            raise HarnessError("DESIGN_TARGET_MISMATCH", "design components do not match the run layout")
+        if item["object_id"] in design_by_id:
+            raise HarnessError("DESIGN_TARGET_MISMATCH", "design component ids are not unique")
+        design_by_id[item["object_id"]] = item
+    if set(design_by_id) != set(layout_by_id):
+        raise HarnessError("DESIGN_TARGET_MISMATCH", "design component ids do not match the run layout")
+    target = poses(layout)
+    for object_id, item in design_by_id.items():
+        pose = target[object_id]
+        position = item.get("position_m")
+        yaw = item.get("yaw_rad")
+        if item.get("movable") is not layout_by_id[object_id].get("movable") or not _close_vec(position, pose["position_m"]) or not _close_angle(yaw, pose["yaw_rad"]):
+            raise HarnessError(
+                "DESIGN_TARGET_MISMATCH",
+                "design pose or movable flag does not match the run layout",
+                object_id=object_id,
+            )
+
+
+def _close_vec(got, expected) -> bool:
+    if not isinstance(got, list) or not isinstance(expected, list) or len(got) != len(expected):
+        return False
+    try:
+        return all(math.isfinite(float(item)) and abs(float(item) - float(other)) <= 1e-9 for item, other in zip(got, expected))
+    except (TypeError, ValueError):
+        return False
+
+
+def _close_angle(got, expected) -> bool:
+    try:
+        return math.isfinite(float(got)) and abs(angle_delta(float(got), float(expected))) <= 1e-9
+    except (TypeError, ValueError):
+        return False
+
+
+def component_flags(layout: dict) -> tuple[set[str], set[str]]:
+    movable = {item["object_id"] for item in layout["components"] if item["movable"]}
+    fixed = {item["object_id"] for item in layout["components"] if not item["movable"]}
+    return movable, fixed
+
+
+def plan_repair(layout: dict, world: dict, limits: dict, target_object_id, operation):
+    current = world["current"]
+    target = poses(layout)
+    report, rows = fault_rows(current, layout, limits)
+    by_id = {row["object_id"]: row for row in rows}
+    movable, fixed = component_flags(layout)
+    if target_object_id is not None:
+        if target_object_id in fixed:
+            raise HarnessError(
+                "REPAIR_SCOPE_REJECTED",
+                "A fixed component cannot be targeted",
+                object_id=target_object_id,
+            )
+        if target_object_id not in movable and target_object_id not in fixed:
+            raise HarnessError(
+                "REPAIR_SCOPE_REJECTED",
+                "Unknown component",
+                object_id=target_object_id,
+            )
+        if target_object_id not in by_id:
+            raise HarnessError(
+                "REPAIR_SCOPE_REJECTED",
+                "Only a component proven out of tolerance may be repaired",
+                object_id=target_object_id,
+            )
+        object_id = target_object_id
+    else:
+        if not rows:
+            raise HarnessError("NOTHING_TO_REPAIR", "No component is out of tolerance")
+        position_rows = [row for row in rows if row["position_over"]]
+        pool = position_rows or rows
+        seeded = world.get("seeded_object_id")
+        if seeded and any(row["object_id"] == seeded for row in pool):
+            object_id = seeded
+        else:
+            object_id = max(pool, key=lambda row: (row["position_error_m"], row["angle_error_rad"]))["object_id"]
+    row = by_id[object_id]
+    if operation is None:
+        operation = "translate" if row["position_over"] else "align"
+    if operation not in ("translate", "align"):
+        raise HarnessError("REPAIR_SCOPE_REJECTED", "Repair operation must be translate or align")
+    if operation == "translate" and not row["position_over"]:
+        raise HarnessError(
+            "REPAIR_SCOPE_REJECTED",
+            "Translate requires a position fault on that component",
+            object_id=object_id,
+        )
+    if operation == "align" and not row["angle_over"]:
+        raise HarnessError(
+            "REPAIR_SCOPE_REJECTED",
+            "Align requires an angle fault on that component",
+            object_id=object_id,
+        )
+    pose = current[object_id]
+    goal = target[object_id]
+    action = {
+        "object_id": object_id,
+        "operation": operation,
+        "delta_position_m": [
+            float(left - right) if operation == "translate" else 0.0
+            for left, right in zip(goal["position_m"], pose["position_m"])
+        ],
+        "delta_yaw_rad": angle_delta(goal["yaw_rad"], pose["yaw_rad"]) if operation == "align" else 0.0,
+    }
+    return operation, [object_id], [action], report
+
+
+def plan_assembly(layout: dict, world: dict):
+    if world["revision"] != 0:
+        raise HarnessError("STALE_WORLD_REVISION", "Assembly is only valid at world revision 0")
+    current = world["current"]
+    target = poses(layout)
+    movable = [item["object_id"] for item in layout["components"] if item["movable"]]
+    actions = []
+    for object_id in movable:
+        actions.append({
+            "object_id": object_id,
+            "operation": "place",
+            "delta_position_m": [
+                float(left - right)
+                for left, right in zip(target[object_id]["position_m"], current[object_id]["position_m"])
+            ],
+            "delta_yaw_rad": angle_delta(target[object_id]["yaw_rad"], current[object_id]["yaw_rad"]),
+        })
+    return "assembly", movable, actions
+
+
+def canonical_plan(*, scene, layout, options, experiment, world, phase, allowed, actions) -> tuple[dict, bytes]:
+    plan = {
+        "schema_version": SCHEMA,
+        "source": SOURCE,
+        "scene_revision": scene["scene_revision"],
+        "frame_id": "optical_table",
+        "position_unit": "m",
+        "angle_unit": "rad",
+        "world_revision": world["revision"],
+        "current_sha256": digest(encode(world["current"])),
+        "target_sha256": digest(encode(layout)),
+        "assumptions_sha256": digest(encode(options)),
+        "experiment_sha256": experiment["contract_sha256"],
+        "phase": phase,
+        "allowed_object_ids": list(allowed),
+        "actions": actions,
+    }
+    try:
+        dumped = AlgorithmPlan.model_validate(plan).model_dump()
+    except ValidationError as exc:
+        raise HarnessError("PLAN_REJECTED", "AlgorithmPlan schema rejected", issues=_issues(exc)) from exc
+    return dumped, encode(dumped)
+
+
+def _map_sim_error(message: str) -> str:
+    text = message.lower()
+    if "stale" in text:
+        return "STALE_WORLD_REVISION"
+    if "fixed" in text or "single-object" in text or "authorization" in text or "scope" in text:
+        return "REPAIR_SCOPE_REJECTED"
+    if "hash" in text or "changed" in text or "does not match" in text or "tamper" in text:
+        return "PROVENANCE_REJECTED"
+    return "SIM_REJECTED"
+
+
+def _graph_state(*, request, experiment, scene, layout, options, world, plan_path, plan_sha, plan, result=None,
+                 artifact_path=None, artifact_sha=None) -> dict:
+    state = {
+        "request": request,
+        "algorithm_experiment": experiment,
+        "layout": layout,
+        "scene": scene,
+        "provider": "agent" if plan.get("phase") == "assembly" else "replay",
+        "plan_path": plan_path,
+        "plan_sha256": plan_sha,
+        "algorithm_state": world,
+        "algorithm_options": options,
+        "algorithm_decisions": [{
+            "node": "controller",
+            "target_object_ids": list(plan["allowed_object_ids"]),
+        }],
+    }
+    if result is not None:
+        state["algorithm_result"] = result
+    if artifact_path is not None:
+        state["artifact_path"] = artifact_path
+        state["artifact_sha256"] = artifact_sha
+    return state
+
+
+def accept_plan_file(root: Path, **kwargs):
+    raw = read_bytes(root / kwargs["plan_path"])
+    plan = AlgorithmPlan.model_validate(decode_json(raw.decode())).model_dump()
+    services = AlgorithmServices(root, ServiceFault)
+    try:
+        services.plan(_graph_state(plan=plan, **kwargs))
+    except (ValueError, ServiceFault) as exc:
+        raise HarnessError(_map_sim_error(str(exc)), str(exc)) from exc
+    return plan
+
+
+def apply_simulation(root: Path, staging: Path, **kwargs):
+    plan = accept_plan_file(root, **kwargs)
+    services = AlgorithmServices(root, ServiceFault)
+    try:
+        return services.sim(_graph_state(plan=plan, **kwargs), staging, 1)
+    except (ValueError, ServiceFault) as exc:
+        raise HarnessError(_map_sim_error(str(exc)), str(exc)) from exc
+
+
+def verify_simulation(root: Path, **kwargs):
+    raw = read_bytes(root / kwargs["plan_path"])
+    plan = AlgorithmPlan.model_validate(decode_json(raw.decode())).model_dump()
+    services = AlgorithmServices(root, ServiceFault)
+    try:
+        return services.verify_archive(_graph_state(plan=plan, **kwargs))
+    except (ValueError, ServiceFault) as exc:
+        raise HarnessError("INDEPENDENT_RECOMPUTE_FAILED", str(exc)) from exc
+
+
+def run_suite(suite, intent, design):
+    reject_bad_json(suite, "test_suite")
+    parsed_intent, parsed_design, issues = structural_design(intent, design)
+    try:
+        TestSuite.model_validate(suite)
+    except ValidationError as exc:
+        raise HarnessError("TEST_SUITE_INVALID", "TestSuite schema rejected", issues=_issues(exc)) from exc
+    # Re-encode so a non-finite number cannot hide inside a nested value.
+    suite = decode_json(encode(suite).decode())
+    report = evaluate_suite(suite, parsed_intent, parsed_design)
+    return report, parsed_intent, parsed_design, issues
+
+
+def out_of_tolerance_ids(result: dict) -> list[str]:
+    limits = result["limits"]
+    found = []
+    for object_id, value in result["position_errors_m"].items():
+        if value > limits["position_m"] or result["angle_errors_rad"][object_id] > limits["angle_rad"]:
+            found.append(object_id)
+    return sorted(found)
+
+
+def sim_violation_payload(result: dict) -> dict:
+    limits = result["limits"]
+    return {
+        "kind": "sim",
+        "mechanical_passed": result["mechanical_passed"],
+        "optical_passed": result["optical_passed"],
+        "position_errors_m": result["position_errors_m"],
+        "angle_errors_rad": result["angle_errors_rad"],
+        "limits": {"position_m": limits["position_m"], "angle_rad": limits["angle_rad"]},
+    }
+
+
+def definition_matches(spec: dict, candidate) -> None:
+    reject_bad_json(candidate, "experiment_definition")
+    try:
+        parsed = ExperimentDefinition.model_validate(candidate).model_dump()
+    except ValidationError as exc:
+        raise HarnessError("EXPERIMENT_REJECTED", "ExperimentDefinition schema rejected", issues=_issues(exc)) from exc
+    stored = []
+    for item in spec["components"]:
+        stored.append({
+            "object_id": item["object_id"],
+            "label": item.get("label", ""),
+            "position_m": item["position_m"],
+            "yaw_rad": item.get("yaw_rad", 0.0),
+            "movable": item["movable"],
+        })
+    if parsed["components"] != stored or parsed["title"] != spec["title"]:
+        raise HarnessError("EXPERIMENT_CHANGED", "The experiment definition does not match this run")

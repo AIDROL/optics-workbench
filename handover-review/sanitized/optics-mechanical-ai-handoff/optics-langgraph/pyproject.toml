@@ -13,7 +13,7 @@ dependencies = ["langgraph>=1,<2", "langgraph-checkpoint-sqlite>=3,<4", "pydanti
 optics-graph = "optics_graph.cli:main"
 
 [tool.setuptools]
-packages = ["optics_graph"]
+packages = ["optics_graph", "optics_graph.harness"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
