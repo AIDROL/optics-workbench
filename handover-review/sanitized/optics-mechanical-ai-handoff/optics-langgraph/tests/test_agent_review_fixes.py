@@ -458,13 +458,6 @@ def test_m3_pause_at_awaiting_decision_says_what_is_going_on(servers):
     assert "finished" not in text and "waiting for an agent decision" in text and "Nothing is executing" in text
 
 
-def test_m3_panel_labels_the_waiting_state_and_does_not_show_it_as_an_outcome():
-    html = (Path(mcp_runs.__file__).parent / "panel.html").read_text()
-    assert 'awaiting_decision:"Waiting for an agent decision"' in html
-    assert "'awaiting_review','awaiting_decision','pause_requested'" in html  # not a finished "Run outcome" row
-    assert 'agent_design:ui("Agent design")' in html
-
-
 # ---- L2 ----------------------------------------------------------------------------------------------------------
 def test_l2_deleting_the_rejections_file_resets_the_budget_but_never_the_validation(servers):
     """Decision: accepted and documented (see agent_decisions module docstring). The 3-try budget bounds a looping

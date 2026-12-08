@@ -290,50 +290,6 @@ def client_post_without_lifespan(app):
     return TestClient(app).post("/mcp", content="{}", headers=MCP_HEADERS).status_code
 
 
-def test_m4_presentation_close_runs_even_if_the_lifespan_body_fails(tmp_path, monkeypatch):
-    class Presentation:
-        closed = []
-
-        def close(self, wait=True):
-            self.closed.append(wait)
-    presentation = Presentation()
-
-    def broken(*args, **kwargs):
-        raise RuntimeError("cannot build the MCP server")
-    monkeypatch.setattr(mcp_runs, "build_hosted_server", broken)
-    app = server.create_app(Runtime(tmp_path), presentation)
-    with pytest.raises(RuntimeError, match="cannot build"):
-        with TestClient(app):
-            pass
-    assert presentation.closed == [False]
-
-
-def test_m4_presentation_close_runs_when_the_session_manager_cannot_start(tmp_path, monkeypatch):
-    class Presentation:
-        closed = []
-
-        def close(self, wait=True):
-            self.closed.append(wait)
-    presentation = Presentation()
-    real = mcp_runs.build_hosted_server
-
-    def build(*args, **kwargs):
-        mcp = real(*args, **kwargs)
-        mcp.streamable_http_app()
-
-        class Exploding:
-            def run(self):
-                raise RuntimeError("session manager failed")
-        mcp._session_manager = Exploding()
-        return mcp
-    monkeypatch.setattr(mcp_runs, "build_hosted_server", build)
-    app = server.create_app(Runtime(tmp_path), presentation)
-    with pytest.raises(RuntimeError, match="session manager failed"):
-        with TestClient(app):
-            pass
-    assert presentation.closed == [False]
-
-
 # ---- Task A: behaviour through the server's own runtime ---------------------------------------------
 def test_start_via_mcp_is_active_in_api_reaches_algorithm_passed_and_evidence_verifies(app_env, monkeypatch):
     client, runtime, data = app_env
@@ -914,18 +870,6 @@ def test_m1_a_worker_blocked_on_the_runtime_lock_is_waiting(app_env):
         finally:
             fcntl.flock(other_process, fcntl.LOCK_UN)
     assert wait_finished(client, run_id)["status"] == "algorithm_passed"
-
-
-def test_c_panel_labels_come_from_display_state():
-    html = (Path(server.__file__).parent / "panel.html").read_text()
-    assert "const stateLabel=r=>statuses[r.display_state] || statuses[r.status] || r.status;" in html
-    assert "$('status').textContent=stateLabel(s);" in html
-    assert html.count("statuses[r.status] || r.status") == 1  # only inside stateLabel; history rows use stateLabel too
-    for label in ("executing:", "resuming:", "waiting_for_worker:", "not_executing_here:"):
-        assert label in html
-    assert "orphaned" not in html
-    assert "Not running (no worker" not in html
-    assert "may be running in another process" in html
 
 
 # ---- control requests vs a waiting continue, through HTTP and MCP -----------------------------------------

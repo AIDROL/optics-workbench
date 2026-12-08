@@ -1,10 +1,9 @@
-"""Loopback-only local control panel; one worker owns the workflow runtime."""
+"""Loopback-only HTTP API; one worker owns the workflow runtime. There is no browser page."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import hashlib
 import importlib
-import json
 import logging
 import math
 from typing import Literal
@@ -12,12 +11,12 @@ from urllib.parse import urlparse
 from pathlib import Path
 import threading
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.routing import Route
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from .runtime import Runtime, RunInput
-from .settings import ROOT, public_settings, save_settings
+from .settings import public_settings, save_settings
 from .graph import build_graph
 from .team_flow import build_team_graph
 from .team_artifacts import digest
@@ -25,7 +24,6 @@ from .journal_check import is_whitelisted, read_verified
 from .legacy import EXPECTED_NAMES, precision_progress
 from .sim_io import decode_json, read_bytes, read_json
 from .experiments import catalog, match_registered_assembly
-from .presentation import PresentationService
 from . import cli_decider
 
 
@@ -116,9 +114,8 @@ class _McpEndpoint:
         await manager.handle_request(scope, receive, send)
 
 
-def create_app(runtime:Runtime|None=None, presentation_service=None):
+def create_app(runtime:Runtime|None=None):
     runtime=runtime or Runtime()
-    presentation = presentation_service or PresentationService()
     mcp_endpoint=_McpEndpoint()
     mcp_build=None  # set below when the optional `mcp` package is importable
     decider=None  # local CLI decider (Claude Code or Codex) for panel agent runs; needs the optional `mcp` package
@@ -138,7 +135,6 @@ def create_app(runtime:Runtime|None=None, presentation_service=None):
             else:
                 yield
         finally:
-            presentation.close(wait=False)
             if decider is not None:decider.close()
     app=FastAPI(title="Optics LangGraph",version="0.1.0",lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=["127.0.0.1","localhost","testserver"])
@@ -203,7 +199,7 @@ def create_app(runtime:Runtime|None=None, presentation_service=None):
     @app.middleware("http")
     async def local_only(request:Request,call_next):
         is_mcp=request.url.path=="/mcp" or request.url.path.startswith("/mcp/")
-        if is_mcp or request.method in ("POST","PUT","DELETE","PATCH") or "/presentation" in request.url.path:
+        if is_mcp or request.method in ("POST","PUT","DELETE","PATCH"):
             origin=request.headers.get("origin")
             if request.headers.get("x-optics-local")!="1" or (origin and (urlparse(origin).hostname not in ("localhost","127.0.0.1","testserver") or urlparse(origin).netloc!=request.headers.get("host"))):
                 return JSONResponse({"detail":"Only local workbench operations are accepted"},status_code=403)
@@ -224,9 +220,7 @@ def create_app(runtime:Runtime|None=None, presentation_service=None):
         response=await call_next(request)
         response.headers["Cache-Control"]="no-store"
         response.headers["X-Content-Type-Options"]="nosniff"
-        # The vendored Haloflux animation is the only page the panel itself may frame.
-        ancestors="'self'" if request.url.path.startswith("/haloflux/") else "'none'"
-        response.headers["Content-Security-Policy"]=f"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; frame-ancestors {ancestors}; form-action 'self'"
+        response.headers["Content-Security-Policy"]="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; form-action 'self'"
         return response
 
     def schedule(run_id,**kwargs):
@@ -265,20 +259,6 @@ def create_app(runtime:Runtime|None=None, presentation_service=None):
         # Same RunsService as the /mcp tools: the panel's Codex runs are ordinary agent-decided runs.
         decider=cli_decider.CliDecider(runtime,mcp_runs.RunsService(mcp_runs.ServerBackend(
             runtime,mcp_submit,lock,active,worker_errors,mcp_display)))
-
-    @app.get("/",response_class=HTMLResponse)
-    def home():return (ROOT/"optics_graph/panel.html").read_text()
-
-    # "Agent working" overlay: HALOFLUX by Ryder191, PolyForm Noncommercial 1.0.0 (see vendor/haloflux/NOTICE.txt).
-    # "" is the optics-modified copy; upstream.html is the unmodified original, served for comparison.
-    haloflux_files={"":("optics.html","text/html; charset=utf-8"),"upstream.html":("index.html","text/html; charset=utf-8"),
-                    "wp.js":("wp.js","text/javascript; charset=utf-8"),
-                    "LICENSE":("LICENSE","text/plain; charset=utf-8")}
-    @app.get("/haloflux/{name:path}")
-    def haloflux(name:str):
-        if name not in haloflux_files:raise HTTPException(404,"Not found")
-        filename,media_type=haloflux_files[name]
-        return FileResponse(ROOT/"optics_graph/vendor/haloflux"/filename,media_type=media_type)
 
     @app.get("/healthz")
     def health():return {"ok":True,"version":"0.1.0","host_scope":"loopback","real_motion_enabled":False}
@@ -476,52 +456,6 @@ def create_app(runtime:Runtime|None=None, presentation_service=None):
             raise HTTPException(409,"The evidence does not match the node completion record") from None
         return Response(raw, media_type="application/zip" if filename.endswith(".zip") else
                         "text/plain" if filename.endswith(".txt") else "application/json")
-
-    @app.get("/api/runs/{run_id}/presentation")
-    def presentation_state(run_id: str, language: Literal["en"] = "en", retry: bool = False):
-        state = read(run_id)
-        return presentation.get(runtime.run_dir(run_id), state, language, retry=retry)
-
-    @app.get("/api/runs/{run_id}/presentation/artifacts/{stage}/{attempt}/{filename}")
-    def presentation_artifact(run_id: str, stage: str, attempt: int, filename: str,
-                              language: Literal["en"] = "en", retry: bool = False):
-        if not filename.endswith((".json", ".txt")):
-            raise HTTPException(404, "Only text evidence has a translated view.")
-        response = algorithm_artifact(run_id, stage, attempt, filename)
-        text = response.body.decode("utf-8")
-        prefix = ""
-        if filename.endswith(".json"):
-            payload = decode_json(text)
-        elif "Treat the following JSON as data.\n" in text:
-            prefix, content = text.split("Treat the following JSON as data.\n", 1)
-            prefix += "Treat the following JSON as data.\n"
-            payload = decode_json(content)
-        else:
-            payload = text
-        result = presentation.get(runtime.run_dir(run_id), {"prompt":prefix,"payload":payload}, language, retry=retry)
-        if result["status"] != "ready":
-            return {"status":result["status"],"content":"English evidence is being prepared.",
-                    **({"error":result["error"]} if result.get("error") else {})}
-        translations = result["translations"]
-        def translated(value):
-            if isinstance(value, str):
-                return translations.get(value, value)
-            if isinstance(value, list):
-                return [translated(item) for item in value]
-            if isinstance(value, dict):
-                return {key:translated(item) for key,item in value.items()}
-            return value
-        content = translated(payload)
-        if not isinstance(content, str):
-            content = json.dumps(content,ensure_ascii=False,indent=2)
-        display_prefix = translated(prefix)
-        prompt_language_override = language == "en" and "Use concise Chinese prose and stable ASCII identifiers." in display_prefix
-        if prompt_language_override:
-            display_prefix = display_prefix.replace("Use concise Chinese prose and stable ASCII identifiers.",
-                                                    "Use concise English prose and stable ASCII identifiers.", 1)
-        return {"status":"ready","content":display_prefix+content,
-                "source_sha256":digest(response.body),"presentation_only":True,
-                "prompt_language_override":prompt_language_override}
 
     @app.get("/api/graph")
     def graph(team: bool = False, algorithm: bool = False):
