@@ -89,8 +89,14 @@ def evaluate(current, target, limits=None):
 
 
 class AlgorithmServices:
-    def __init__(self, root, error_type):
+    def __init__(self, root, error_type, observer=None, planner=None, simulator=None, executor=None):
+        from .adapters import DryRunExecutor, LegacyBenchObserver, LegacyBenchSimulator, LegacyMotionPlanner
+
         self.root, self.Error = root, error_type
+        self.observer = observer or LegacyBenchObserver()
+        self.planner = planner or LegacyMotionPlanner()
+        self.simulator = simulator or LegacyBenchSimulator()
+        self.executor = executor or DryRunExecutor()
 
     def fail(self, code, message, target=None, details=None):
         raise self.Error(code, message, target, details)
@@ -127,10 +133,7 @@ class AlgorithmServices:
                 "local_registered_request":experiment["source"] == "registered_reference"}
 
     def vision(self, state, path, attempt):
-        observation = {"schema_version":"algorithm-observation/v1", "source":SOURCE,
-                       "frame_id":"optical_table", "world_revision":state["algorithm_state"]["revision"],
-                       "observations":deepcopy(state["algorithm_state"]["current"]),
-                       "camera_measured":False}
+        observation = self.observer.observe(state["algorithm_state"])
         atomic(path/"prob0.json", encode(observation))
         if self.injected(state, "vision", attempt):
             self.fail("SYNTHETIC_OBSERVATION_MISSING", "Test case: the observation record is missing. Return to input and acquire the simulated observation again.", "input")
@@ -212,10 +215,7 @@ class AlgorithmServices:
         if part:
             if not any(c["object_id"] == part and c["movable"] for c in state["layout"]["components"]):
                 self.fail("ALGORITHM_FIXED_OBJECT", "The fault target is a fixed component and cannot be moved.")
-            actions = [{"object_id":part, "operation":operation,
-                        "delta_position_m":[float(t-c) if operation == "translate" else 0.
-                                            for t,c in zip(target[part]["position_m"], current[part]["position_m"])],
-                        "delta_yaw_rad":angle_delta(target[part]["yaw_rad"], current[part]["yaw_rad"]) if operation == "align" else 0.}]
+            actions = [self.planner.command(part, operation, current[part], target[part])]
         plan = {"schema_version":SCHEMA, "source":SOURCE, "scene_revision":state["scene"]["scene_revision"],
                 "frame_id":"optical_table", "position_unit":"m", "angle_unit":"rad",
                 "world_revision":world["revision"], "current_sha256":digest(encode(current)),
@@ -303,20 +303,14 @@ class AlgorithmServices:
                     if (plan["phase"] != "assembly" or any(abs(a-b)>1e-12 for a,b in zip(delta,expected))
                             or abs(yaw-angle_delta(target[part]["yaw_rad"],before[part]["yaw_rad"]))>1e-12):
                         raise ValueError("The initial assembly does not match the agent target")
-                    world["current"][part] = {"position_m":[c+d for c,d in zip(before[part]["position_m"],delta)],
-                                              "yaw_rad":before[part]["yaw_rad"]+yaw}
-                    if part == world["seeded_object_id"]:
-                        world["current"][part]["position_m"][0] += state["algorithm_options"]["initial_position_error_m"]
-                        world["current"][part]["yaw_rad"] += state["algorithm_options"]["initial_angle_error_rad"]
-                    continue
-                if action["operation"] == "translate":
+                elif action["operation"] == "translate":
                     if any(abs(a-b)>1e-12 for a,b in zip(delta, expected)) or yaw != 0.:
                         raise ValueError("The translation proposal does not match the current error")
                 elif any(delta) or abs(yaw-angle_delta(target[part]["yaw_rad"],before[part]["yaw_rad"]))>1e-12:
                     raise ValueError("The yaw proposal does not match the current error")
-                world["current"][part]["position_m"] = [c+state["algorithm_options"]["position_response"]*d
-                                                        for c,d in zip(before[part]["position_m"], delta)]
-                world["current"][part]["yaw_rad"] += state["algorithm_options"]["angle_response"]*yaw
+                self.simulator.apply(
+                    world["current"][part], action, state["algorithm_options"],
+                    part == world["seeded_object_id"])
             world["revision"] += 1
             result = {"source":SOURCE, "physical_verified":False, "attempt":attempt, "before":before, "after":world["current"],
                       "moved_ids":[a["object_id"] for a in plan["actions"]],
@@ -336,9 +330,7 @@ class AlgorithmServices:
                 archive.writestr(name, blob)
         archive_data = buffer.getvalue()
         atomic(path/"artifact.zip", archive_data)
-        observation = {"schema_version":"algorithm-observation/v1", "source":SOURCE,
-                       "camera_measured":False, "frame_id":"optical_table", "world_revision":world["revision"],
-                       "observations":deepcopy(world["current"])}
+        observation = self.observer.observe(world)
         return {"algorithm_state":world, "algorithm_result":result, "prob":observation,
                 "algorithm_history":[] if reused else [deepcopy(result)],
                 "artifact_path":str((path/"artifact.zip").relative_to(self.root)),
@@ -376,17 +368,9 @@ class AlgorithmServices:
             raise ValueError("The simulation result does not match the bench at the start of the plan")
         recomputed = deepcopy(result["before"])
         for action in plan["actions"]:
-            pose = recomputed[action["object_id"]]
-            if action["operation"] == "place":
-                pose["position_m"] = [c+d for c,d in zip(pose["position_m"],action["delta_position_m"])]
-                pose["yaw_rad"] += action["delta_yaw_rad"]
-                if action["object_id"] == state["algorithm_state"]["seeded_object_id"]:
-                    pose["position_m"][0] += state["algorithm_options"]["initial_position_error_m"]
-                    pose["yaw_rad"] += state["algorithm_options"]["initial_angle_error_rad"]
-                continue
-            pose["position_m"] = [c+state["algorithm_options"]["position_response"]*d
-                                  for c,d in zip(pose["position_m"], action["delta_position_m"])]
-            pose["yaw_rad"] += state["algorithm_options"]["angle_response"]*action["delta_yaw_rad"]
+            self.simulator.apply(
+                recomputed[action["object_id"]], action, state["algorithm_options"],
+                action["object_id"] == state["algorithm_state"]["seeded_object_id"])
         if recomputed != result["after"]:
             raise ValueError("The simulated bench does not follow this round's command and response rules")
         checks = evaluate(result["after"], poses(state["layout"]),(state.get("algorithm_experiment") or {}).get("execution_limits"))
@@ -461,9 +445,8 @@ class AlgorithmServices:
                 or verification.get("artifact_sha256") != state["artifact_sha256"]
                 or self.injected(state, "execution", attempt) and state.get("team_fault") != "matrix"):
             self.fail("ALGORITHM_HANDOFF_REJECTED", "The executor dry-run refused the handoff: acceptance or file binding does not match.")
-        receipt = {"source":SOURCE, "status":"accepted_dry_run", "motions_sent":0,
-                   "physical_verified":False, "plan_hash":digest(raw),
-                   "artifact_sha256":state["artifact_sha256"], "checks":verification["checks"]}
+        receipt = self.executor.receipt(
+            plan_hash=digest(raw), artifact_sha256=state["artifact_sha256"], checks=verification["checks"])
         atomic(path/"plan.json", raw)
         atomic(path/"execution_receipt.json", encode(receipt))
         return {"result":receipt}

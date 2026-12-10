@@ -4,6 +4,12 @@ from ast import literal_eval
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
+from .algorithm_sim import ANGLE_LIMIT
+from .beam_observables import F6, measurement_vector, subset_fits
+
+SEPARATION_MIN = 4.0
+CENTROID_VARIANCE_M2 = 2.5e-9
+
 
 class PrecisionRepair(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -54,9 +60,70 @@ ACTION_DESCRIPTIONS = {
 }
 
 
+def _insufficient(reason, *, separation=None, owners=()):
+    return {
+        "status": "INSUFFICIENT",
+        "reason": reason,
+        "owners": list(owners),
+        "repair_object_id": None,
+        "advisory": True,
+        "separation": separation,
+    }
+
+
+def attribute_fault(observation, nominal_poses, *, limits=None, bindings_verified=True):
+    """Spot-centroid attribution. Fringe frequency is only the aliasing guard."""
+    angle_limit = ANGLE_LIMIT if limits is None else limits["angle_rad"]
+    if bindings_verified is not True:
+        return _insufficient("unbound")
+    fringe = observation.get("fringe") or {}
+    if fringe.get("aliasing_guard_triggered") is True:
+        return _insufficient("aliasing_guard")
+    planes = tuple(plane["z_m"] for plane in observation["spot_planes"])
+    if len(planes) < 2:
+        return _insufficient("aliasing_guard")
+    measurement = measurement_vector(observation["spot_planes"], nominal_poses)
+    fits = subset_fits(measurement, nominal_poses, planes, CENTROID_VARIANCE_M2)
+    component_fits = [item for item in fits if F6 not in item["owners"]]
+    camera_fits = [item for item in fits if F6 in item["owners"]]
+    if not component_fits:
+        return _insufficient("separation")
+    best_chi2 = component_fits[0]["chi2"]
+    acceptable = [item for item in component_fits if item["chi2"] - best_chi2 < SEPARATION_MIN]
+    acceptable.sort(key=lambda item: (len(item["owners"]), item["chi2"], item["owners"]))
+    best = acceptable[0]
+    f6_only = next((item for item in camera_fits if item["owners"] == (F6,)), None)
+    if f6_only is not None and best["chi2"] - f6_only["chi2"] >= SEPARATION_MIN:
+        return _insufficient(
+            "camera_extrinsic", separation=best["chi2"] - f6_only["chi2"], owners=f6_only["owners"])
+    peers = [
+        item for item in component_fits
+        if len(item["owners"]) == len(best["owners"]) and item["owners"] != best["owners"]
+    ]
+    second = min(peers, key=lambda item: (item["chi2"], item["owners"])) if peers else None
+    separation = None if second is None else second["chi2"] - best["chi2"]
+    if second is None or separation < SEPARATION_MIN:
+        return _insufficient("separation", separation=separation, owners=best["owners"])
+    over = []
+    for name in best["owners"]:
+        yaw, pitch = best["beta"][name]
+        if max(abs(yaw), abs(pitch)) > angle_limit:
+            over.append(name)
+    if len(over) == 1:
+        return {
+            "status": "OWNER",
+            "reason": "single_owner",
+            "owners": list(best["owners"]),
+            "repair_object_id": over[0],
+            "advisory": len(best["owners"]) > 1,
+            "separation": separation,
+        }
+    reason = "coupled_within_tolerance" if not over else "coupled_over_tolerance"
+    return _insufficient(reason, separation=separation, owners=best["owners"])
+
+
 def repair_evidence(result, previous_actions):
-    if (result.get("bindings_verified") is not True
-            or result.get("added_sensor_noise") != {"rgb_std_8bit": 0., "optical_std": 0.}):
+    if result.get("bindings_verified") is not True:
         return None, None
     verification = result.get("verification") or {}
     code = "FINAL_BODY_POSE_OUTSIDE_1MM_1DEG"

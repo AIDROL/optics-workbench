@@ -11,6 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..algorithm_experiment import ExperimentDefinition, build_experiment, verify_experiment, verify_target
+from ..adapters import command_action
 from ..algorithm_sim import (
     ANGLE_LIMIT,
     POSITION_LIMIT,
@@ -23,6 +24,7 @@ from ..algorithm_sim import (
     evaluate,
     poses,
 )
+from ..beam_observables import render_beam
 from ..design_agent import Design, Intent, check_design
 from ..experiments import catalog, is_registered, load_experiment, validate_registered_layout
 from ..contracts import validate_layout
@@ -220,16 +222,17 @@ def _estimated_poses(world: dict) -> list[dict]:
     return poses
 
 
-def _spot_planes(poses: list[dict]) -> list[dict]:
-    if poses:
-        origin_x = sum(item["position_m"][0] for item in poses) / len(poses)
-        origin_y = sum(item["position_m"][1] for item in poses) / len(poses)
-    else:
-        origin_x = origin_y = 0.0
-    return [
-        {"z_m": z, "centroid_m": [origin_x, origin_y], "radius_m": 1.0e-3}
-        for z in (0.05, 0.15)
-    ]
+def _spot_bundle(poses: list[dict]) -> dict:
+    layout = {
+        item["object_id"]: {
+            "position_m": list(item["position_m"]),
+            "yaw_rad": item["yaw_rad"],
+            "pitch_rad": item["pitch_rad"],
+        }
+        for item in poses
+    }
+    return render_beam(layout, layout, seed=0, jacobian_scale=1.0, housing_offset_m=(0.0, 0.0),
+                       pixel_m=0.0, noise_std_m=0.0)
 
 
 def _motion_state(world: dict) -> str:
@@ -242,6 +245,7 @@ def _motion_state(world: dict) -> str:
 def observation_of(world: dict, camera: str = "synthetic_table", receipt_status: str | None = None) -> dict:
     camera_id = resolve_camera(camera)
     poses = _estimated_poses(world)
+    beam = _spot_bundle(poses)
     document = {
         "schema_version": OBSERVABLE_SCHEMA,
         "source": SOURCE,
@@ -250,8 +254,8 @@ def observation_of(world: dict, camera: str = "synthetic_table", receipt_status:
         "frame_id": "optical_table",
         "calibration_id": SIM_CALIBRATION_ID,
         "poses": poses,
-        "spot_planes": _spot_planes(poses),
-        "fringe": {"visibility": 0.0, "fringe_freq_cpm": 0.0, "aliasing_guard_triggered": False},
+        "spot_planes": beam["spot_planes"],
+        "fringe": beam["fringe"],
         "motion_state": _motion_state(world),
         "receipt_status": receipt_status if receipt_status is not None else "absent",
     }
@@ -516,17 +520,7 @@ def plan_repair(layout: dict, world: dict, limits: dict, target_object_id, opera
             "Align requires an angle fault on that component",
             object_id=object_id,
         )
-    pose = current[object_id]
-    goal = target[object_id]
-    action = {
-        "object_id": object_id,
-        "operation": operation,
-        "delta_position_m": [
-            float(left - right) if operation == "translate" else 0.0
-            for left, right in zip(goal["position_m"], pose["position_m"])
-        ],
-        "delta_yaw_rad": angle_delta(goal["yaw_rad"], pose["yaw_rad"]) if operation == "align" else 0.0,
-    }
+    action = command_action(object_id, operation, current[object_id], target[object_id])
     return operation, [object_id], [action], report
 
 
@@ -536,17 +530,7 @@ def plan_assembly(layout: dict, world: dict):
     current = world["current"]
     target = poses(layout)
     movable = [item["object_id"] for item in layout["components"] if item["movable"]]
-    actions = []
-    for object_id in movable:
-        actions.append({
-            "object_id": object_id,
-            "operation": "place",
-            "delta_position_m": [
-                float(left - right)
-                for left, right in zip(target[object_id]["position_m"], current[object_id]["position_m"])
-            ],
-            "delta_yaw_rad": angle_delta(target[object_id]["yaw_rad"], current[object_id]["yaw_rad"]),
-        })
+    actions = [command_action(object_id, "place", current[object_id], target[object_id]) for object_id in movable]
     return "assembly", movable, actions
 
 

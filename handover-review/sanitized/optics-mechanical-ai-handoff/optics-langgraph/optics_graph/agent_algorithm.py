@@ -4,8 +4,9 @@ import math
 
 from . import design_agent
 from .algorithm_experiment import package_design, reference_for, verify_experiment
+from .adapters import command_action
 from .algorithm_sim import (AlgorithmServices, AlgorithmOptions, AlgorithmPlan, SOURCE, SCHEMA,
-                            POSITION_LIMIT, ANGLE_LIMIT, poses, angle_delta, evaluate)
+                            POSITION_LIMIT, ANGLE_LIMIT, poses, evaluate)
 from .experiments import load_experiment
 from .agent_decisions import AgentDecisionGateway, EXTERNAL_MODEL
 from .gateway import ModelGateway, CandidateFormatError, RetryableGatewayError
@@ -278,11 +279,7 @@ class AgentAlgorithmServices(AlgorithmServices):
         movable = {c["object_id"] for c in state["layout"]["components"] if c["movable"]}
         if not set(ids) <= movable or (not assembly and len(ids) != 1):
             self.fail("REPAIR_SCOPE_UNPROVEN", "The plan exceeds the validated movable range.")
-        actions = [{"object_id":oid,"operation":operation,
-                    "delta_position_m":[float(t-c) if operation in {"translate","place"} else 0.
-                                        for t,c in zip(target[oid]["position_m"],current[oid]["position_m"])],
-                    "delta_yaw_rad":angle_delta(target[oid]["yaw_rad"],current[oid]["yaw_rad"])
-                                    if operation in {"align","place"} else 0.} for oid in ids]
+        actions = [command_action(oid, operation, current[oid], target[oid]) for oid in ids]
         plan = AlgorithmPlan.model_validate({"schema_version":SCHEMA,"source":SOURCE,
             "scene_revision":state["scene"]["scene_revision"],"frame_id":"optical_table","position_unit":"m","angle_unit":"rad",
             "world_revision":world["revision"],"current_sha256":digest(encode(current)),
