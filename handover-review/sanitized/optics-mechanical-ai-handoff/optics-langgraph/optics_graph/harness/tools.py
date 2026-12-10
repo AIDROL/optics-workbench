@@ -6,7 +6,9 @@ import math
 from copy import deepcopy
 from pathlib import Path
 
-from pydantic import ValidationError
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..algorithm_experiment import ExperimentDefinition, build_experiment, verify_experiment, verify_target
 from ..algorithm_sim import (
@@ -65,6 +67,81 @@ def reject_bad_json(value, path="args") -> None:
 # Same allow-list as mcp_runs.ALLOWED_OPTIONS. initial_* would let an agent erase the seeded error.
 ALLOWED_OPTIONS = {"delay_s": (0.0, 2.0), "position_response": (0.0, 1.0), "angle_response": (0.0, 1.0)}
 
+CAMERA_REGISTRY = {
+    "global_cam": "global_cam",
+    "wrist_cam": "wrist_cam",
+    "beam_cam": "beam_cam",
+    "synthetic_table": "beam_cam",
+}
+OBSERVABLE_SCHEMA = "bench-observable/v1"
+SIM_CALIBRATION_ID = "sim-bench-calib/v1"
+SENSOR_POSITION_COV_M2 = 2.5e-9
+SENSOR_ANGLE_COV_RAD2 = math.radians(0.02) ** 2
+_LEAKED_KEYS = frozenset({
+    "seeded_object_id", "world_revision", "out_of_tolerance", "bench_truth",
+    "hidden_delta", "position_error_m", "angle_error_rad",
+})
+
+
+class PoseEstimate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    object_id: str = Field(min_length=1)
+    position_m: list[float] = Field(min_length=3, max_length=3)
+    yaw_rad: float
+    pitch_rad: float
+    position_cov_m2: float = Field(ge=0)
+    angle_cov_rad2: float = Field(ge=0)
+
+
+class SpotPlane(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    z_m: float
+    centroid_m: list[float] = Field(min_length=2, max_length=2)
+    radius_m: float = Field(ge=0)
+
+
+class FringeSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    visibility: float = Field(ge=0, le=1)
+    fringe_freq_cpm: float = Field(ge=0)
+    aliasing_guard_triggered: bool
+
+
+class Observable(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    schema_version: Literal["bench-observable/v1"]
+    source: Literal["algorithm_v1"]
+    camera_id: Literal["global_cam", "wrist_cam", "beam_cam"]
+    camera_measured: Literal[False]
+    frame_id: Literal["optical_table"]
+    calibration_id: str = Field(min_length=1)
+    poses: list[PoseEstimate]
+    spot_planes: list[SpotPlane] = Field(min_length=2)
+    fringe: FringeSummary
+    motion_state: Literal["idle", "moving", "unknown"]
+    receipt_status: str
+
+
+def resolve_camera(camera: str) -> str:
+    if not isinstance(camera, str) or camera not in CAMERA_REGISTRY:
+        raise HarnessError(
+            "CAMERA_REJECTED",
+            "camera must be global_cam, wrist_cam, beam_cam, or the legacy alias synthetic_table",
+        )
+    return CAMERA_REGISTRY[camera]
+
+
+def leaked_ground_truth_keys(value) -> set[str]:
+    found = set()
+    if isinstance(value, dict):
+        found.update(set(value) & _LEAKED_KEYS)
+        for item in value.values():
+            found.update(leaked_ground_truth_keys(item))
+    elif isinstance(value, list):
+        for item in value:
+            found.update(leaked_ground_truth_keys(item))
+    return found
+
 
 def parse_options(raw) -> dict:
     if raw is None:
@@ -113,14 +190,82 @@ def seed_world(layout: dict, options: dict) -> dict:
     }
 
 
-def observation_of(world: dict) -> dict:
-    return {
-        "schema_version": "algorithm-observation/v1",
+def _sensor_bias(world: dict) -> tuple[float, float, float]:
+    raw = world.get("sensor_bias_m")
+    if raw is None:
+        return (0.0, 0.0, 0.0)
+    if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+        raise HarnessError("OBSERVATION_REJECTED", "sensor_bias_m must be three metres")
+    bias = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
+            raise HarnessError("OBSERVATION_REJECTED", "sensor_bias_m must be finite")
+        bias.append(float(item))
+    return (bias[0], bias[1], bias[2])
+
+
+def _estimated_poses(world: dict) -> list[dict]:
+    bias = _sensor_bias(world)
+    poses = []
+    for object_id in world["current"]:
+        pose = world["current"][object_id]
+        poses.append({
+            "object_id": object_id,
+            "position_m": [float(pose["position_m"][i]) + bias[i] for i in range(3)],
+            "yaw_rad": float(pose["yaw_rad"]),
+            "pitch_rad": float(pose.get("pitch_rad", 0.0)),
+            "position_cov_m2": SENSOR_POSITION_COV_M2,
+            "angle_cov_rad2": SENSOR_ANGLE_COV_RAD2,
+        })
+    return poses
+
+
+def _spot_planes(poses: list[dict]) -> list[dict]:
+    if poses:
+        origin_x = sum(item["position_m"][0] for item in poses) / len(poses)
+        origin_y = sum(item["position_m"][1] for item in poses) / len(poses)
+    else:
+        origin_x = origin_y = 0.0
+    return [
+        {"z_m": z, "centroid_m": [origin_x, origin_y], "radius_m": 1.0e-3}
+        for z in (0.05, 0.15)
+    ]
+
+
+def _motion_state(world: dict) -> str:
+    state = world.get("motion_state", "idle")
+    if state not in ("idle", "moving", "unknown"):
+        raise HarnessError("OBSERVATION_REJECTED", "motion_state is not idle, moving, or unknown")
+    return state
+
+
+def observation_of(world: dict, camera: str = "synthetic_table", receipt_status: str | None = None) -> dict:
+    camera_id = resolve_camera(camera)
+    poses = _estimated_poses(world)
+    document = {
+        "schema_version": OBSERVABLE_SCHEMA,
         "source": SOURCE,
-        "frame_id": "optical_table",
-        "world_revision": world["revision"],
-        "observations": deepcopy(world["current"]),
+        "camera_id": camera_id,
         "camera_measured": False,
+        "frame_id": "optical_table",
+        "calibration_id": SIM_CALIBRATION_ID,
+        "poses": poses,
+        "spot_planes": _spot_planes(poses),
+        "fringe": {"visibility": 0.0, "fringe_freq_cpm": 0.0, "aliasing_guard_triggered": False},
+        "motion_state": _motion_state(world),
+        "receipt_status": receipt_status if receipt_status is not None else "absent",
+    }
+    try:
+        return Observable.model_validate(document).model_dump()
+    except ValidationError as exc:
+        raise HarnessError("OBSERVATION_REJECTED", "Observable schema rejected", issues=_issues(exc)) from exc
+
+
+def estimated_layout(world: dict, camera: str = "synthetic_table") -> dict:
+    observation = observation_of(world, camera)
+    return {
+        item["object_id"]: {"position_m": list(item["position_m"]), "yaw_rad": item["yaw_rad"]}
+        for item in observation["poses"]
     }
 
 
@@ -323,7 +468,7 @@ def component_flags(layout: dict) -> tuple[set[str], set[str]]:
 
 
 def plan_repair(layout: dict, world: dict, limits: dict, target_object_id, operation):
-    current = world["current"]
+    current = estimated_layout(world)
     target = poses(layout)
     report, rows = fault_rows(current, layout, limits)
     by_id = {row["object_id"]: row for row in rows}
@@ -353,11 +498,7 @@ def plan_repair(layout: dict, world: dict, limits: dict, target_object_id, opera
             raise HarnessError("NOTHING_TO_REPAIR", "No component is out of tolerance")
         position_rows = [row for row in rows if row["position_over"]]
         pool = position_rows or rows
-        seeded = world.get("seeded_object_id")
-        if seeded and any(row["object_id"] == seeded for row in pool):
-            object_id = seeded
-        else:
-            object_id = max(pool, key=lambda row: (row["position_error_m"], row["angle_error_rad"]))["object_id"]
+        object_id = max(pool, key=lambda row: (row["position_error_m"], row["angle_error_rad"]))["object_id"]
     row = by_id[object_id]
     if operation is None:
         operation = "translate" if row["position_over"] else "align"

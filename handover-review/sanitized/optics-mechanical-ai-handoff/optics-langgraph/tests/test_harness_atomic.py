@@ -36,7 +36,7 @@ def init_michelson(tmp_path, **options):
     gw = gateway(tmp_path)
     created = gw.run_init(MICHELSON, algorithm_options={"delay_s": 0, **options} or None)
     assert created["ok"], created
-    assert created["seeded_object_id"] == "L25"
+    assert "seeded_object_id" not in created and "world_revision" not in created
     assert created["physical_verified"] is False
     return gw, created["run_id"]
 
@@ -44,8 +44,10 @@ def init_michelson(tmp_path, **options):
 def poses_of(gw, run_id):
     observed = gw.bench_observe(run_id)
     assert observed["ok"] and observed["camera_measured"] is False
-    assert observed["observation"]["source"] == SOURCE
-    return observed, observed["observation"]["observations"]
+    observation = observed["observation"]
+    assert observation["source"] == SOURCE and observation["camera_measured"] is False
+    assert observation["schema_version"] == "bench-observable/v1"
+    return observed, {item["object_id"]: item for item in observation["poses"]}
 
 
 def repair_until_passed(gw, run_id, object_id="L25", rounds=4):
@@ -122,8 +124,8 @@ def analytic_bundle():
 def test_michelson_closed_loop_repairs_the_seeded_error_and_passes_dry(tmp_path):
     gw, run_id = init_michelson(tmp_path)
     observed, poses = poses_of(gw, run_id)
-    assert observed["world_revision"] == 0
-    assert "L25" in {row["object_id"] for row in observed["out_of_tolerance"]}
+    assert "world_revision" not in observed and "out_of_tolerance" not in observed
+    assert "seeded_object_id" not in observed
     l25 = poses["L25"]
     target = next(item for item in load_experiment("michelson_full")[1]["components"]
                   if item["object_id"] == "L25")["target_pose"]["position_m"]
@@ -150,7 +152,7 @@ def test_custom_definition_repairs_and_evaluates_analytic_tests(tmp_path):
     gw = gateway(tmp_path)
     created = gw.run_init(custom_request())
     assert created["ok"] and created["profile_id"] == "algorithm_custom"
-    assert created["seeded_object_id"] == "A"
+    assert "seeded_object_id" not in created
     intent, design, suite = analytic_bundle()
     report = gw.optics_test_eval(created["run_id"], suite, intent, design)
     assert report["ok"] and report["passed"] is True, report
@@ -203,7 +205,7 @@ def test_repair_scope_rejects_neighbors_fixed_parts_and_stale_revisions(tmp_path
     })
     gw = gateway(tmp_path)
     created = gw.run_init(request)
-    assert created["ok"] and created["seeded_object_id"] == "MOV"
+    assert created["ok"] and "seeded_object_id" not in created
     run_id = created["run_id"]
     cert = gw.design_validate(run_id)
     assert cert["ok"], cert
@@ -221,10 +223,10 @@ def test_repair_scope_rejects_neighbors_fixed_parts_and_stale_revisions(tmp_path
     after = poses_of(gw, run_id)[1]
     assert after["NBR"] == before["NBR"] and after["FIX"] == before["FIX"]
     assert after["MOV"] != before["MOV"]
-    revision = after and gw.bench_observe(run_id)["world_revision"]
+    held = poses_of(gw, run_id)[1]
     stale = gw.sim_execute(run_id, align["plan_sha256"])
     assert stale["code"] == "STALE_WORLD_REVISION"
-    assert gw.bench_observe(run_id)["world_revision"] == revision
+    assert poses_of(gw, run_id)[1] == held
 
 
 def test_sim_execute_is_idempotent(tmp_path):
@@ -234,12 +236,11 @@ def test_sim_execute_is_idempotent(tmp_path):
     assert plan["ok"], plan
     first = gw.sim_execute(run_id, plan["plan_sha256"])
     assert first["ok"] and first["idempotent_replay"] is False
-    revision = gw.bench_observe(run_id)["world_revision"]
     pose = poses_of(gw, run_id)[1]["L25"]
     second = gw.sim_execute(run_id, plan["plan_sha256"])
     assert second["ok"] and second["idempotent_replay"] is True
     assert second["artifact_sha256"] == first["artifact_sha256"]
-    assert second["world_revision"] == first["world_revision"] == revision
+    assert second["world_revision"] == first["world_revision"]
     assert poses_of(gw, run_id)[1]["L25"] == pose
 
 
@@ -446,7 +447,8 @@ def test_run_init_rejects_options_that_erase_the_seed(tmp_path):
     assert created["ok"], created
     target = next(item for item in load_experiment("michelson_full")[1]["components"]
                   if item["object_id"] == "L25")["target_pose"]["position_m"]
-    observed = gw.bench_observe(created["run_id"])["observation"]["observations"]["L25"]["position_m"]
+    poses = gw.bench_observe(created["run_id"])["observation"]["poses"]
+    observed = next(item for item in poses if item["object_id"] == "L25")["position_m"]
     assert observed[0] - target[0] == pytest.approx(0.003)
 
 
@@ -501,7 +503,7 @@ def test_identical_sim_failures_trip_and_replay_stays_tripped(tmp_path):
     plan = gw.motion_plan(run_id, cert["design_cert_sha256"], operation="translate")
     first = gw.sim_execute(run_id, plan["plan_sha256"])
     assert first["ok"] and first["mechanical_passed"] is False
-    revision = gw.bench_observe(run_id)["world_revision"]
+    revision = read_json(tmp_path / "harness-runs" / run_id / "state.json", limit=FILE_LIMIT)["world"]["revision"]
     cert = gw.design_validate(run_id)
     plan = gw.motion_plan(run_id, cert["design_cert_sha256"], operation="translate")
     tripped = gw.sim_execute(run_id, plan["plan_sha256"])
@@ -509,7 +511,7 @@ def test_identical_sim_failures_trip_and_replay_stays_tripped(tmp_path):
     again = gw.sim_execute(run_id, plan["plan_sha256"])
     assert again["code"] == "CIRCUIT_BREAKER_TRIPPED" and again["ok"] is False
     assert again["idempotent_replay"] is True
-    assert gw.bench_observe(run_id)["world_revision"] == revision + 1
+    assert read_json(tmp_path / "harness-runs" / run_id / "state.json", limit=FILE_LIMIT)["world"]["revision"] == revision + 1
 
 
 def test_state_and_verdict_can_exceed_the_plan_size_limit(tmp_path):

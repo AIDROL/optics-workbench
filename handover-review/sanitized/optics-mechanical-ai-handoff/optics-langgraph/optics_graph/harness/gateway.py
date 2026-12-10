@@ -236,28 +236,22 @@ class Gateway:
         self.ledger.save_state(run_dir, state)
         return {
             "ok": True, "run_id": run_id, "profile_id": selected, "input_sha256": input_sha,
-            "seeded_object_id": world["seeded_object_id"], "world_revision": 0,
             "source": SOURCE, "physical_verified": False, "camera_measured": False, "motions_sent": 0,
             "uri": f"harness-runs/{run_id}/input.json",
         }
 
     def _bench_observe(self, holder, run_id, camera):
         run_dir, state = self._open(holder, run_id)
-        if camera != "synthetic_table":
-            self._raise(state, "CAMERA_REJECTED", "Only the synthetic_table camera exists in this simulation")
-        observation = tools.observation_of(state["world"])
+        receipt = (state.get("execution_receipt") or {}).get("status")
+        observation = self._bind(state, tools.observation_of, state["world"], camera, receipt)
         blob = encode(observation)
         obs_sha = digest(blob)
         path = run_dir / "observations" / f"{obs_sha}.json"
         if not path.exists():
             self.ledger.write_json_new(path, observation)
-        limits = tools.repair_limits(state["experiment"])
-        _report, rows = tools.fault_rows(state["world"]["current"], state["layout"], limits)
         return {
             "ok": True, "observation": observation, "obs_sha256": obs_sha,
-            "uri": f"observations/{obs_sha}.json", "out_of_tolerance": rows,
-            "seeded_object_id": state["world"].get("seeded_object_id"),
-            "world_revision": state["world"]["revision"],
+            "uri": f"observations/{obs_sha}.json",
             "source": SOURCE, "physical_verified": False, "camera_measured": False, "motions_sent": 0,
         }
 
@@ -283,6 +277,7 @@ class Gateway:
             elif test_suite is not None:
                 pure, parsed_intent, parsed_design, structure = self._bind(
                     state, tools.run_suite, test_suite, parsed_intent, parsed_design)
+                self._bind(state, tools.assert_design_matches_layout, parsed_design, state["layout"])
                 if structure or not pure.get("passed"):
                     report = {"passed": False, "issues": [
                         {"code": "OPTICAL_TEST_FAILED", "message": "Analytic tests did not pass", "report": pure},
@@ -292,6 +287,8 @@ class Gateway:
                     suite_sha = digest(encode(test_suite))
                     report_sha = digest(encode(pure))
                     self._store_report(run_dir, state, test_suite, parsed_intent, parsed_design, pure, suite_sha, report_sha)
+            else:
+                self._bind(state, tools.assert_design_matches_layout, parsed_design, state["layout"])
         if not report.get("passed"):
             payload = {"kind": "design", "issues": report.get("issues", [])}
             self._counterexample(state, payload, "DESIGN_REJECTED", "Design validation failed")
