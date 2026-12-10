@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .algorithm_sim import ANGLE_LIMIT
-from .beam_observables import F6, measurement_vector, subset_fits
+from .beam_observables import F6, fit_columns, measurement_vector, subset_fits
 
 SEPARATION_MIN = 4.0
 CENTROID_VARIANCE_M2 = 2.5e-9
@@ -71,8 +71,19 @@ def _insufficient(reason, *, separation=None, owners=()):
     }
 
 
-def attribute_fault(observation, nominal_poses, *, limits=None, bindings_verified=True):
-    """Spot-centroid attribution. Fringe frequency is only the aliasing guard."""
+def _healthy(separation=None):
+    return {
+        "status": "HEALTHY",
+        "reason": "healthy",
+        "owners": [],
+        "repair_object_id": None,
+        "advisory": False,
+        "separation": separation,
+    }
+
+
+def attribute_fault(observation, nominal_poses, *, limits=None, bindings_verified=True,
+                    centroid_variance_m2=CENTROID_VARIANCE_M2):
     angle_limit = ANGLE_LIMIT if limits is None else limits["angle_rad"]
     if bindings_verified is not True:
         return _insufficient("unbound")
@@ -83,7 +94,10 @@ def attribute_fault(observation, nominal_poses, *, limits=None, bindings_verifie
     if len(planes) < 2:
         return _insufficient("aliasing_guard")
     measurement = measurement_vector(observation["spot_planes"], nominal_poses)
-    fits = subset_fits(measurement, nominal_poses, planes, CENTROID_VARIANCE_M2)
+    _beta, chi2_0 = fit_columns(measurement, [], centroid_variance_m2)
+    if chi2_0 < SEPARATION_MIN:
+        return _healthy(0.0)
+    fits = subset_fits(measurement, nominal_poses, planes, centroid_variance_m2)
     component_fits = [item for item in fits if F6 not in item["owners"]]
     camera_fits = [item for item in fits if F6 in item["owners"]]
     if not component_fits:
@@ -92,6 +106,9 @@ def attribute_fault(observation, nominal_poses, *, limits=None, bindings_verifie
     acceptable = [item for item in component_fits if item["chi2"] - best_chi2 < SEPARATION_MIN]
     acceptable.sort(key=lambda item: (len(item["owners"]), item["chi2"], item["owners"]))
     best = acceptable[0]
+    improvement = chi2_0 - best["chi2"]
+    if improvement < SEPARATION_MIN:
+        return _healthy(improvement)
     f6_only = next((item for item in camera_fits if item["owners"] == (F6,)), None)
     if f6_only is not None and best["chi2"] - f6_only["chi2"] >= SEPARATION_MIN:
         return _insufficient(

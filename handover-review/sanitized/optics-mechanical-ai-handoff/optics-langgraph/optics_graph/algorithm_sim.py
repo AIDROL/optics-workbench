@@ -246,6 +246,11 @@ def parse_plan(document, *, now=None):
         moment = moment.replace(tzinfo=timezone.utc)
     if moment.astimezone(timezone.utc) > expiry:
         raise PlanRejected("PLAN_EXPIRED", "plan expires_at is in the past")
+    actions = plan["actions"]
+    waypoints = plan["waypoints"]
+    if len(waypoints) != len(actions) or any(
+            waypoint["object_id"] != action["object_id"] for waypoint, action in zip(waypoints, actions)):
+        raise PlanRejected("WAYPOINTS_MISMATCH", "waypoints must follow the actions in length and object_id order")
     return plan
 
 

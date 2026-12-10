@@ -5,7 +5,9 @@ import json
 import pytest
 
 from optics_graph.agent_algorithm import AgentAlgorithmServices
+from optics_graph.algorithm_sim import CALIBRATION_ID
 from optics_graph.harness.tools import readout_certificate
+from optics_graph.team_artifacts import digest
 from test_harness_atomic import MICHELSON, gateway, repair_until_passed
 
 
@@ -103,6 +105,44 @@ def test_small_spot_motion_is_flagged_unresolvable_without_blocking_the_certific
         camera="beam_cam")
     assert tiny["receipt_unresolvable"] is True and tiny["k_sigma"] == 3.0
     assert large["receipt_unresolvable"] is False and large["snr"] >= 3.0
+
+
+def test_verify_rejects_a_different_camera_or_calibration_and_persists_the_readback(tmp_path):
+    gw, run_id = _lock(tmp_path, "not_applied")
+    before = _receipt(tmp_path, run_id)
+    wrong_camera = gw.arm_verify_unknown(run_id, camera="wrist_cam")
+    assert wrong_camera["code"] == "VERIFY_CERT_MISMATCH"
+    assert _receipt(tmp_path, run_id) == before
+    state_path = tmp_path / "harness-runs" / run_id / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["readout_cert"]["calibration_id"] = "other-calib"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    wrong_calibration = gw.arm_verify_unknown(run_id)
+    assert wrong_calibration["code"] == "CALIBRATION_MISMATCH"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["readout_cert"]["calibration_id"] = CALIBRATION_ID
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    checked = gw.arm_verify_unknown(run_id)
+    assert checked["verdict"] == "not_applied"
+    obs_path = tmp_path / "harness-runs" / run_id / "observations" / f"{checked['obs_sha256']}.json"
+    evidence_path = tmp_path / "harness-runs" / run_id / "reports" / f"verify-{checked['evidence_sha256']}.json"
+    assert digest(obs_path.read_bytes()) == checked["obs_sha256"]
+    assert digest(evidence_path.read_bytes()) == checked["evidence_sha256"]
+    assert json.loads(evidence_path.read_text(encoding="utf-8"))["obs_sha256"] == checked["obs_sha256"]
+    assert _receipt(tmp_path, run_id) == before
+
+
+def test_bench_observe_and_the_plan_share_one_calibration_id(tmp_path):
+    from test_harness_atomic import init_michelson
+
+    gw, run_id = init_michelson(tmp_path)
+    observed = gw.bench_observe(run_id)
+    assert observed["observation"]["calibration_id"] == CALIBRATION_ID
+    cert = gw.design_validate(run_id)
+    plan = gw.motion_plan(run_id, cert["design_cert_sha256"], operation="translate")
+    assert plan["ok"], plan
+    document = json.loads((tmp_path / "harness-runs" / run_id / "plans" / plan["plan_sha256"] / "plan.json").read_text())
+    assert document["calibration_id"] == CALIBRATION_ID
 
 
 def test_agent_verify_stays_advisory_and_refuses_a_known_receipt(tmp_path):

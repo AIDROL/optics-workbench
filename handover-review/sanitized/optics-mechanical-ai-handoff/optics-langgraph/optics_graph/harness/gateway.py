@@ -230,19 +230,49 @@ class Gateway:
         frozen_receipt = dict(receipt)
         frozen_lock = state.get("lock")
         frozen_motions = state.get("motions_sent")
+        camera_id = self._bind(state, tools.resolve_camera, camera)
+        if camera_id != certificate.get("camera_id"):
+            self._raise(state, "VERIFY_CERT_MISMATCH", "camera_id does not match the pre-dispatch certificate")
         actions = self._plan_actions(state, run_dir, receipt["plan_hash"])
         nominal = state["world"].get("predicted") or state["world"]["current"]
         moved = deepcopy(nominal)
         tools.apply_command_to_plant(moved, actions, 1.0)
-        camera_id = self._bind(state, tools.resolve_camera, camera)
         held = tools.observation_of(tools.plant_world(nominal, nominal), camera_id, "unknown")
         applied = tools.observation_of(tools.plant_world(moved, nominal), camera_id, "unknown")
         observed = self._bind(state, tools.observation_of, state["world"], camera, "unknown")
+        if observed.get("calibration_id") != certificate.get("calibration_id"):
+            self._raise(state, "CALIBRATION_MISMATCH", "observation calibration_id does not match the certificate")
         verdict = tools.classify_readback(
             observed, applied, held,
             motion_state=state["world"].get("motion_state", "idle"),
             receipt_unresolvable=bool(certificate.get("receipt_unresolvable")),
         )
+        obs_sha = digest(encode(observed))
+        obs_path = run_dir / "observations" / f"{obs_sha}.json"
+        if not obs_path.exists():
+            self.ledger.write_json_new(obs_path, observed)
+        advisory = {
+            "schema_version": "harness-verify-advisory/v1",
+            "run_id": state["run_id"],
+            "plan_sha256": receipt["plan_hash"],
+            "obs_sha256": obs_sha,
+            "camera_id": observed["camera_id"],
+            "calibration_id": observed["calibration_id"],
+            "verdict": verdict,
+            "advisory_only": True,
+            "lock_cleared": False,
+            "resend_authorized": False,
+            "receipt_replaced": False,
+            "receipt_unresolvable": bool(certificate.get("receipt_unresolvable")),
+            "source": SOURCE,
+            "physical_verified": False,
+            "camera_measured": False,
+            "motions_sent": 0,
+        }
+        evidence_sha = digest(encode(advisory))
+        evidence_path = run_dir / "reports" / f"verify-{evidence_sha}.json"
+        if not evidence_path.exists():
+            self.ledger.write_json_new(evidence_path, advisory)
         if (state.get("execution_receipt") != frozen_receipt or state.get("lock") != frozen_lock
                 or state.get("motions_sent") != frozen_motions):
             self._raise(state, "VERIFY_MUTATED", "verify changed the receipt or the lock")
@@ -254,6 +284,8 @@ class Gateway:
             "resend_authorized": False,
             "receipt_replaced": False,
             "receipt_unresolvable": bool(certificate.get("receipt_unresolvable")),
+            "obs_sha256": obs_sha,
+            "evidence_sha256": evidence_sha,
             "source": SOURCE,
             "physical_verified": False,
             "camera_measured": False,
@@ -609,6 +641,8 @@ class Gateway:
             return {"ok": True, "section": "verdict", "verdict": read_json(path, limit=FILE_LIMIT),
                     "source": SOURCE, "physical_verified": False, "camera_measured": False, "motions_sent": 0}
         path = self.ledger.resolve_inside(run_dir, uri)
+        if path.resolve() == (run_dir / "state.json").resolve():
+            self._raise(state, "PATH_REJECTED", "state.json is server state and is not an evidence artifact")
         if path.is_dir():
             self._raise(state, "PATH_REJECTED", "uri names a directory; choose a file or a listed section")
         if path.suffix == ".zip" or path.name.endswith(".zip"):

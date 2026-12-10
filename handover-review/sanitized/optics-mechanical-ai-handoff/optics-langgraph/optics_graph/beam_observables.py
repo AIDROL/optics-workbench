@@ -27,7 +27,7 @@ def _quantize(value: float, pixel_m: float) -> float:
 
 
 def _angular_gain(z_plane: float, z_comp: float) -> float:
-    return math.exp(-((z_plane - z_comp) / 0.08) ** 2)
+    return 2.0 * max(0.0, z_plane - z_comp)
 
 
 def plane_shifts(actual: dict, nominal: dict, planes=PLANE_Z_M, *, scale: float = 1.0,

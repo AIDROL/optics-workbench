@@ -19,6 +19,7 @@ from ..algorithm_sim import (
     SOURCE,
     AlgorithmOptions,
     AlgorithmServices,
+    CALIBRATION_ID,
     PlanRejected,
     complete_plan,
     parse_plan,
@@ -78,7 +79,6 @@ CAMERA_REGISTRY = {
     "synthetic_table": "beam_cam",
 }
 OBSERVABLE_SCHEMA = "bench-observable/v1"
-SIM_CALIBRATION_ID = "sim-bench-calib/v1"
 SENSOR_POSITION_COV_M2 = 2.5e-9
 SENSOR_ANGLE_COV_RAD2 = math.radians(0.02) ** 2
 _LEAKED_KEYS = frozenset({
@@ -291,7 +291,7 @@ def observation_of(world: dict, camera: str = "synthetic_table", receipt_status:
         "camera_id": camera_id,
         "camera_measured": False,
         "frame_id": "optical_table",
-        "calibration_id": SIM_CALIBRATION_ID,
+        "calibration_id": CALIBRATION_ID,
         "poses": poses,
         "spot_planes": beam["spot_planes"],
         "fringe": beam["fringe"],
@@ -375,7 +375,11 @@ def classify_readback(observed, applied, held, *, motion_state, receipt_unresolv
 def estimated_layout(world: dict, camera: str = "synthetic_table") -> dict:
     observation = observation_of(world, camera)
     return {
-        item["object_id"]: {"position_m": list(item["position_m"]), "yaw_rad": item["yaw_rad"]}
+        item["object_id"]: {
+            "position_m": list(item["position_m"]),
+            "yaw_rad": item["yaw_rad"],
+            "pitch_rad": item["pitch_rad"],
+        }
         for item in observation["poses"]
     }
 

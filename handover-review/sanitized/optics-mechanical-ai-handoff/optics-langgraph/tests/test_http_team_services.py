@@ -56,6 +56,9 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.dispatches += 1
             if self.server.delay_s:
                 time.sleep(self.server.delay_s)
+            if self.server.force_status:
+                self._json(self.server.force_status, {"status": "unknown" if self.server.force_status in (502, 503, 504) else "error"})
+                return
             if self.server.drop:
                 self.connection.shutdown(socket.SHUT_RDWR)
                 return
@@ -108,6 +111,7 @@ def server():
     httpd.dispatches = 0
     httpd.delay_s = 0
     httpd.drop = False
+    httpd.force_status = None
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
@@ -155,6 +159,46 @@ def test_version_or_calibration_mismatch_does_not_dispatch(server):
     with pytest.raises(ServiceIdentityError):
         client.submit_job({"task": "dry-run"}, "key-1")
     assert server.dispatches == 0
+
+
+def test_dropped_connection_and_gateway_timeout_are_unknown_once(server):
+    server.drop = True
+    client = _client(server)
+    with pytest.raises(ExecutionUnknownError) as dropped:
+        client.submit_job({"task": "dry-run"}, "key-drop")
+    assert dropped.value.status == "unknown" and server.dispatches == 1
+    server.drop = False
+    server.force_status = 504
+    with pytest.raises(ExecutionUnknownError) as timed:
+        client.submit_job({"task": "dry-run"}, "key-504")
+    assert timed.value.status == "unknown" and server.dispatches == 2
+
+
+def test_malformed_job_id_and_base_url_are_rejected(server):
+    client = _client(server)
+    for job_id in ("../secret", "a/b", "has space", "id?x=1"):
+        with pytest.raises(ValueError):
+            client.job_status(job_id)
+        with pytest.raises(ValueError):
+            client.cancel_job(job_id)
+    assert server.dispatches == 0
+    with pytest.raises(ServiceIdentityError):
+        HttpTeamServices(
+            "http://127.0.0.1:9/v1",
+            robot_model_id=ROBOT_MODEL_ID,
+            calibration_id=CALIBRATION_ID,
+            frame_id="optical_table",
+        ).healthz()
+    bare = HttpTeamServices(
+        "http://127.0.0.1",
+        robot_model_id=ROBOT_MODEL_ID,
+        calibration_id=CALIBRATION_ID,
+        frame_id="optical_table",
+        timeout=0.2,
+    )
+    with pytest.raises(ServiceIdentityError) as caught:
+        bare.healthz()
+    assert "path, query, or fragment" not in str(caught.value)
 
 
 def test_timeout_after_post_is_unknown_and_is_not_resent(server):

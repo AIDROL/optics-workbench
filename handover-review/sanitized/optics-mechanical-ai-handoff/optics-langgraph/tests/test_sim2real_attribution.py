@@ -3,6 +3,8 @@
 import math
 from copy import deepcopy
 
+import pytest
+
 from optics_graph.adapters import LegacyBenchObserver
 from optics_graph.algorithm_sim import ANGLE_LIMIT, SOURCE, AlgorithmServices
 from optics_graph.beam_observables import nominal_columns, render_beam
@@ -137,6 +139,27 @@ def test_unbound_evidence_and_nonzero_noise_keep_legacy_failure_routing():
     assert agent == "precision_optics_agent"
     assert proposal["failure_code"] == "COARSE_OPTICAL_ARMS"
     assert repair_evidence({**noisy, "bindings_verified": False}, []) == (None, None)
+
+
+def test_a_quiet_bench_is_healthy_and_variance_is_an_input():
+    nominal = _poses()
+    quiet = render_beam(nominal, nominal, seed=3, jacobian_scale=1.0, housing_offset_m=(0.0, 0.0),
+                        pixel_m=0.0, noise_std_m=1.0e-6)
+    diagnosis = attribute_fault(quiet, nominal, centroid_variance_m2=2.5e-9)
+    assert diagnosis["status"] == "HEALTHY" and diagnosis["reason"] == "healthy"
+    assert diagnosis["repair_object_id"] is None
+    moved = deepcopy(nominal)
+    moved["B"]["yaw_rad"] = 0.02
+    loud = _render(moved, nominal)
+    owned = attribute_fault(loud, nominal, centroid_variance_m2=2.5e-9)
+    assert owned["repair_object_id"] == "B"
+
+
+def test_upstream_plane_has_no_angular_lever():
+    from optics_graph.beam_observables import _angular_gain
+
+    assert _angular_gain(0.05, 0.10) == 0.0
+    assert _angular_gain(0.30, 0.10) == pytest.approx(0.40)
 
 
 def test_fringe_frequency_crosses_the_two_plane_nyquist_guard():

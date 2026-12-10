@@ -2,9 +2,13 @@
 from hashlib import sha256
 import http.client
 import json
+import re
 import subprocess
 import sys
 from urllib.parse import urlparse
+
+_JOB_ID = re.compile(r"^[A-Za-z0-9._-]+$")
+_UNKNOWN_HTTP = frozenset({502, 503, 504})
 
 from .settings import PROJECT, ROOT
 from .sim_io import read_bytes, read_json
@@ -126,17 +130,23 @@ class HttpTeamServices:
             "POST", "/v1/jobs", body, {"Idempotency-Key": idempotency_key}, unknown_on_transport_error=True)
         if status == 409:
             raise IdempotencyConflictError("idempotency key was reused with a different body")
-        if status not in (200, 201) or not isinstance(response, dict):
+        if status in _UNKNOWN_HTTP:
+            raise ExecutionUnknownError("POST /v1/jobs outcome is unknown")
+        if status in (200, 201, 202) and isinstance(response, dict) and response.get("status") == "unknown":
+            raise ExecutionUnknownError("POST /v1/jobs outcome is unknown")
+        if status not in (200, 201, 202) or not isinstance(response, dict):
             raise ServiceIdentityError(f"job create rejected with status {status}")
         return response
 
     def job_status(self, job_id):
+        self._require_job_id(job_id)
         status, body = self._request("GET", f"/v1/jobs/{job_id}")
         if status != 200 or not isinstance(body, dict):
             raise ServiceIdentityError(f"job status rejected with status {status}")
         return body
 
     def cancel_job(self, job_id):
+        self._require_job_id(job_id)
         status, body = self._request("POST", f"/v1/jobs/{job_id}/cancel", {})
         if status != 200 or not isinstance(body, dict):
             raise ServiceIdentityError(f"job cancel rejected with status {status}")
@@ -149,10 +159,16 @@ class HttpTeamServices:
             if remote.get(key) != expected:
                 raise ServiceIdentityError(f"{key} does not match the bound service")
 
+    def _require_job_id(self, job_id):
+        if not isinstance(job_id, str) or _JOB_ID.fullmatch(job_id) is None:
+            raise ValueError("job_id must match [A-Za-z0-9._-]+")
+
     def _request(self, method, path, payload=None, headers=None, *, unknown_on_transport_error=False):
         parsed = urlparse(self.base_url)
-        if parsed.scheme != "http" or not parsed.hostname or parsed.port is None:
-            raise ServiceIdentityError("job client only supports an explicit http://host:port base URL")
+        if (parsed.scheme != "http" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.query or parsed.fragment or parsed.path not in ("", "/")):
+            raise ServiceIdentityError("base_url must be http://host or http://host:port with no path, query, or fragment")
+        port = parsed.port if parsed.port is not None else 80
         outbound = {"Accept": "application/json"}
         body = None
         if payload is not None:
@@ -160,7 +176,7 @@ class HttpTeamServices:
             outbound["Content-Type"] = "application/json"
         if headers:
             outbound.update(headers)
-        connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=self.timeout)
+        connection = http.client.HTTPConnection(parsed.hostname, port, timeout=self.timeout)
         try:
             connection.request(method, path, body=body, headers=outbound)
             response = connection.getresponse()
@@ -177,5 +193,7 @@ class HttpTeamServices:
         try:
             decoded = json.loads(raw.decode("utf-8"))
         except (UnicodeError, json.JSONDecodeError) as exc:
+            if unknown_on_transport_error:
+                raise ExecutionUnknownError("POST /v1/jobs outcome is unknown") from exc
             raise ServiceIdentityError("job service returned non-JSON") from exc
         return status, decoded

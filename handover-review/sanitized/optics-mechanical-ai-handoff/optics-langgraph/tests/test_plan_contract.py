@@ -1,19 +1,25 @@
 """Dry-run plan contract: required hardware fields, pitch, and hard rejection."""
 
 import math
+from copy import deepcopy
 
 import pytest
 
 from optics_graph.algorithm_sim import (
     ANGLE_LIMIT,
     CALIBRATION_ID,
+    POSITION_LIMIT,
     ROBOT_MODEL_ID,
     TOOL_FRAME,
+    AlgorithmOptions,
     PlanRejected,
     complete_plan,
     evaluate,
     parse_plan,
+    poses,
 )
+from optics_graph.experiments import load_experiment
+from optics_graph.harness.tools import plan_repair, repair_limits, seed_world
 
 
 def _current():
@@ -101,3 +107,62 @@ def test_pitch_and_yaw_each_stay_inside_the_existing_angle_limit():
     assert evaluate(pitch_over, target)["optical_passed"] is False
     assert evaluate(yaw_over, target)["optical_passed"] is False
     assert evaluate(pitch_over, target)["limits"]["angle_rad"] == ANGLE_LIMIT
+
+
+def test_waypoints_must_follow_the_actions():
+    plan = _plan()
+    plan["waypoints"] = []
+    with pytest.raises(PlanRejected) as caught:
+        parse_plan(plan)
+    assert caught.value.code == "WAYPOINTS_MISMATCH"
+    renamed = _plan()
+    renamed["waypoints"][0]["object_id"] = "OTHER"
+    with pytest.raises(PlanRejected) as caught:
+        parse_plan(renamed)
+    assert caught.value.code == "WAYPOINTS_MISMATCH"
+
+
+def test_plan_repair_sees_a_pitch_only_fault():
+    _scene, layout = load_experiment("michelson_full")
+    world = seed_world(layout, AlgorithmOptions().model_dump())
+    target = poses(layout)
+    for object_id, pose in target.items():
+        world["current"][object_id] = {
+            "position_m": list(pose["position_m"]),
+            "yaw_rad": pose["yaw_rad"],
+            "pitch_rad": pose["pitch_rad"],
+        }
+    world["current"]["L25"]["pitch_rad"] = ANGLE_LIMIT + 0.02
+    world["bench_truth"] = deepcopy(world["current"])
+    world["predicted"] = deepcopy(world["current"])
+    limits = repair_limits({})
+    assert limits["position_m"] == POSITION_LIMIT and limits["angle_rad"] == ANGLE_LIMIT
+    faulty = {
+        "position_m": list(world["current"]["L25"]["position_m"]),
+        "yaw_rad": world["current"]["L25"]["yaw_rad"],
+        "pitch_rad": world["current"]["L25"]["pitch_rad"],
+    }
+    assert evaluate({"L25": faulty}, {"L25": target["L25"]})["optical_passed"] is False
+    operation, ids, actions, _report = plan_repair(layout, world, limits, "L25", None)
+    assert operation == "align" and ids == ["L25"]
+    assert actions[0]["delta_yaw_rad"] == pytest.approx(0.0)
+    assert actions[0]["delta_pitch_rad"] != 0.0
+    body = {
+        "schema_version": "algorithm-rosi/v1",
+        "source": "algorithm_v1",
+        "scene_revision": "scene",
+        "frame_id": "optical_table",
+        "position_unit": "m",
+        "angle_unit": "rad",
+        "world_revision": 0,
+        "current_sha256": "ab" * 32,
+        "target_sha256": "cd" * 32,
+        "assumptions_sha256": "ef" * 32,
+        "phase": "repair",
+        "allowed_object_ids": ["L25"],
+        "actions": actions,
+    }
+    plan = parse_plan(complete_plan(body, {"L25": faulty}))
+    corrected = dict(faulty)
+    corrected["pitch_rad"] = faulty["pitch_rad"] + plan["actions"][0]["delta_pitch_rad"]
+    assert evaluate({"L25": corrected}, {"L25": target["L25"]})["optical_passed"] is True

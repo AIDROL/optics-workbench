@@ -88,6 +88,16 @@ def test_plan_repair_follows_the_sensor_pose_not_the_hidden_delta():
     assert abs(hidden_delta) > POSITION_LIMIT
 
 
+def test_evidence_read_rejects_state_json(tmp_path):
+    gw, run_id = init_michelson(tmp_path)
+    rejected = gw.evidence_read(run_id, "state.json", section="summary")
+    assert rejected["code"] == "PATH_REJECTED"
+    nested = gw.evidence_read(run_id, "observations/../state.json", section="poses")
+    assert nested["code"] == "PATH_REJECTED"
+    state = json.loads((tmp_path / "harness-runs" / run_id / "state.json").read_text(encoding="utf-8"))
+    assert state["world"]["seeded_object_id"] == "L25"
+
+
 def test_two_hidden_seeds_do_not_change_the_response_keys(tmp_path):
     michelson = gateway(tmp_path)
     first = michelson.run_init(MICHELSON)
