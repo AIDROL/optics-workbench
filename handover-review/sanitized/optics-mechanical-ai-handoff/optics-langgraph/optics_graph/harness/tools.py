@@ -18,8 +18,10 @@ from ..algorithm_sim import (
     SCHEMA,
     SOURCE,
     AlgorithmOptions,
-    AlgorithmPlan,
     AlgorithmServices,
+    PlanRejected,
+    complete_plan,
+    parse_plan,
     angle_delta,
     evaluate,
     poses,
@@ -552,7 +554,9 @@ def canonical_plan(*, scene, layout, options, experiment, world, phase, allowed,
         "actions": actions,
     }
     try:
-        dumped = AlgorithmPlan.model_validate(plan).model_dump()
+        dumped = complete_plan(plan, world["current"])
+    except PlanRejected as exc:
+        raise HarnessError(exc.code, exc.message) from exc
     except ValidationError as exc:
         raise HarnessError("PLAN_REJECTED", "AlgorithmPlan schema rejected", issues=_issues(exc)) from exc
     return dumped, encode(dumped)
@@ -596,7 +600,10 @@ def _graph_state(*, request, experiment, scene, layout, options, world, plan_pat
 
 def accept_plan_file(root: Path, **kwargs):
     raw = read_bytes(root / kwargs["plan_path"])
-    plan = AlgorithmPlan.model_validate(decode_json(raw.decode())).model_dump()
+    try:
+        plan = parse_plan(decode_json(raw.decode()))
+    except PlanRejected as exc:
+        raise HarnessError(exc.code, exc.message) from exc
     services = AlgorithmServices(root, ServiceFault)
     try:
         services.plan(_graph_state(plan=plan, **kwargs))
@@ -616,7 +623,10 @@ def apply_simulation(root: Path, staging: Path, **kwargs):
 
 def verify_simulation(root: Path, **kwargs):
     raw = read_bytes(root / kwargs["plan_path"])
-    plan = AlgorithmPlan.model_validate(decode_json(raw.decode())).model_dump()
+    try:
+        plan = parse_plan(decode_json(raw.decode()))
+    except PlanRejected as exc:
+        raise HarnessError(exc.code, exc.message) from exc
     services = AlgorithmServices(root, ServiceFault)
     try:
         return services.verify_archive(_graph_state(plan=plan, **kwargs))

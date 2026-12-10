@@ -26,7 +26,7 @@ def command_action(object_id: str, operation: str, current_pose: dict, target_po
     from .algorithm_sim import angle_delta
 
     move_position = operation in ("translate", "place")
-    move_yaw = operation in ("align", "place")
+    move_angle = operation in ("align", "place")
     return {
         "object_id": object_id,
         "operation": operation,
@@ -35,7 +35,11 @@ def command_action(object_id: str, operation: str, current_pose: dict, target_po
             for left, right in zip(target_pose["position_m"], current_pose["position_m"])
         ],
         "delta_yaw_rad": (
-            angle_delta(target_pose["yaw_rad"], current_pose["yaw_rad"]) if move_yaw else 0.0
+            angle_delta(target_pose["yaw_rad"], current_pose["yaw_rad"]) if move_angle else 0.0
+        ),
+        "delta_pitch_rad": (
+            angle_delta(float(target_pose.get("pitch_rad", 0.0)), float(current_pose.get("pitch_rad", 0.0)))
+            if move_angle else 0.0
         ),
     }
 
@@ -63,9 +67,12 @@ class LegacyBenchSimulator:
     def apply(self, pose: dict, action: dict, options: dict, seeded_hit: bool) -> dict:
         delta = action["delta_position_m"]
         yaw = action["delta_yaw_rad"]
+        pitch = action.get("delta_pitch_rad", 0.0)
         if action["operation"] == "place":
             pose["position_m"] = [left + right for left, right in zip(pose["position_m"], delta)]
             pose["yaw_rad"] = pose["yaw_rad"] + yaw
+            if "pitch_rad" in pose or pitch:
+                pose["pitch_rad"] = float(pose.get("pitch_rad", 0.0)) + pitch
             if seeded_hit:
                 pose["position_m"][0] += options["initial_position_error_m"]
                 pose["yaw_rad"] += options["initial_angle_error_rad"]
@@ -74,6 +81,8 @@ class LegacyBenchSimulator:
             left + options["position_response"] * right for left, right in zip(pose["position_m"], delta)
         ]
         pose["yaw_rad"] = pose["yaw_rad"] + options["angle_response"] * yaw
+        if "pitch_rad" in pose or pitch:
+            pose["pitch_rad"] = float(pose.get("pitch_rad", 0.0)) + options["angle_response"] * pitch
         return pose
 
 

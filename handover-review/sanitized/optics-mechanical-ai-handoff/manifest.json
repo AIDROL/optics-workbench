@@ -87,7 +87,7 @@
     "references/2026-11-02-optical-agent-flow.md": "3cb39b705539a11eaaa3f19ea77a1b275988994e15ae11c4b37ff2696fbf9df9",
     "references/agent-loop-hardware-realization.md": "3c9068ccc00398be15d8501e0d183df7fd831474770f8accf0b4597e6f8ecee1",
     "schemas/algorithm-options.schema.json": "014626650b2f6773094d590d2ed2a2cde51b6bb70068bdb6802a54eb19a7c11c",
-    "schemas/algorithm-plan.schema.json": "b580a66335dc0830ee828f2b88bd080b8db6325d1eed133cf048a9fe86319953",
+    "schemas/algorithm-plan.schema.json": "eeee8a2485c00c12cb88ffb1f0fb4c196c62f4f1c2ceebf48357ee24a6e48ab9",
     "schemas/repair.schema.json": "f278eea5b0d4ba876a02b4f7dfe1c6adbd8bcf5d55d55beea9daa47829799e0c"
   }
 }

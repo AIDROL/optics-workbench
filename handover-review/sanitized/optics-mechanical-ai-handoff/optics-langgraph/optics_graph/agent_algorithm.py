@@ -5,8 +5,8 @@ import math
 from . import design_agent
 from .algorithm_experiment import package_design, reference_for, verify_experiment
 from .adapters import command_action
-from .algorithm_sim import (AlgorithmServices, AlgorithmOptions, AlgorithmPlan, SOURCE, SCHEMA,
-                            POSITION_LIMIT, ANGLE_LIMIT, poses, evaluate)
+from .algorithm_sim import (AlgorithmServices, AlgorithmOptions, SOURCE, SCHEMA,
+                            POSITION_LIMIT, ANGLE_LIMIT, poses, evaluate, complete_plan)
 from .experiments import load_experiment
 from .agent_decisions import AgentDecisionGateway, EXTERNAL_MODEL
 from .gateway import ModelGateway, CandidateFormatError, RetryableGatewayError
@@ -280,12 +280,12 @@ class AgentAlgorithmServices(AlgorithmServices):
         if not set(ids) <= movable or (not assembly and len(ids) != 1):
             self.fail("REPAIR_SCOPE_UNPROVEN", "The plan exceeds the validated movable range.")
         actions = [command_action(oid, operation, current[oid], target[oid]) for oid in ids]
-        plan = AlgorithmPlan.model_validate({"schema_version":SCHEMA,"source":SOURCE,
+        plan = complete_plan({"schema_version":SCHEMA,"source":SOURCE,
             "scene_revision":state["scene"]["scene_revision"],"frame_id":"optical_table","position_unit":"m","angle_unit":"rad",
             "world_revision":world["revision"],"current_sha256":digest(encode(current)),
             "target_sha256":digest(encode(state["layout"])),"assumptions_sha256":digest(encode(state["algorithm_options"])),
             "experiment_sha256":state["algorithm_experiment"]["contract_sha256"],"phase":"assembly" if assembly else "repair",
-            "allowed_object_ids":ids,"actions":actions}).model_dump()
+            "allowed_object_ids":ids,"actions":actions}, current)
         decision = self.record("controller",state,path,attempt,"initial_assembly" if assembly else operation,reason,ids,
             {"actions":actions,"preserved_object_ids":[k for k in current if k not in ids],"design_changed":False},source)
         if self.injected(state,"controller",attempt):
