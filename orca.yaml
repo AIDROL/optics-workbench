@@ -1,0 +1,27 @@
+# Orca repository configuration for the Optics workbench.
+# Docs: https://orca.dev/docs
+#
+# Notes:
+# - Each worktree gets its own isolated Python 3.12 .venv and .codex/config.toml
+#   via tools/orca-setup.sh, because optics_graph is installed in editable mode
+#   (-e .) and MCP run evidence (data-mcp/) must stay isolated per worktree.
+# - Do NOT add .venv, data/, data-mcp/, or config/local.json to sharedDirectories
+#   or .worktreeinclude.
+
+scripts:
+  setup: |
+    if [ -f tools/orca-setup.sh ]; then
+      sh tools/orca-setup.sh
+    elif [ -n "${ORCA_ROOT_PATH:-}" ] && [ -f "$ORCA_ROOT_PATH/tools/orca-setup.sh" ]; then
+      sh "$ORCA_ROOT_PATH/tools/orca-setup.sh" "$PWD"
+    else
+      echo "orca-setup.sh not found in worktree or ORCA_ROOT_PATH" >&2
+      exit 1
+    fi
+
+setupAgentStartupPolicy: wait-for-setup
+
+defaultTabs:
+  - title: Agent
+  - title: Git status
+    command: git status --short

@@ -28,6 +28,11 @@
         "delta_yaw_rad": {
           "title": "Delta Yaw Rad",
           "type": "number"
+        },
+        "delta_pitch_rad": {
+          "default": 0.0,
+          "title": "Delta Pitch Rad",
+          "type": "number"
         }
       },
       "required": [
@@ -37,6 +42,78 @@
         "delta_yaw_rad"
       ],
       "title": "Action",
+      "type": "object"
+    },
+    "MotionLimits": {
+      "additionalProperties": false,
+      "properties": {
+        "velocity_m_s": {
+          "exclusiveMinimum": 0,
+          "maximum": 1.0,
+          "title": "Velocity M S",
+          "type": "number"
+        },
+        "acceleration_m_s2": {
+          "exclusiveMinimum": 0,
+          "maximum": 5.0,
+          "title": "Acceleration M S2",
+          "type": "number"
+        },
+        "force_n": {
+          "exclusiveMinimum": 0,
+          "maximum": 50.0,
+          "title": "Force N",
+          "type": "number"
+        },
+        "torque_nm": {
+          "exclusiveMinimum": 0,
+          "maximum": 10.0,
+          "title": "Torque Nm",
+          "type": "number"
+        }
+      },
+      "required": [
+        "velocity_m_s",
+        "acceleration_m_s2",
+        "force_n",
+        "torque_nm"
+      ],
+      "title": "MotionLimits",
+      "type": "object"
+    },
+    "Waypoint": {
+      "additionalProperties": false,
+      "properties": {
+        "object_id": {
+          "minLength": 1,
+          "title": "Object Id",
+          "type": "string"
+        },
+        "position_m": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "title": "Position M",
+          "type": "array"
+        },
+        "yaw_rad": {
+          "title": "Yaw Rad",
+          "type": "number"
+        },
+        "pitch_rad": {
+          "default": 0.0,
+          "title": "Pitch Rad",
+          "type": "number"
+        }
+      },
+      "required": [
+        "object_id",
+        "position_m",
+        "yaw_rad"
+      ],
+      "title": "Waypoint",
       "type": "object"
     }
   },
@@ -128,6 +205,37 @@
       "maxItems": 128,
       "title": "Actions",
       "type": "array"
+    },
+    "robot_model_id": {
+      "minLength": 1,
+      "title": "Robot Model Id",
+      "type": "string"
+    },
+    "calibration_id": {
+      "minLength": 1,
+      "title": "Calibration Id",
+      "type": "string"
+    },
+    "tool_frame": {
+      "minLength": 1,
+      "title": "Tool Frame",
+      "type": "string"
+    },
+    "waypoints": {
+      "items": {
+        "$ref": "#/$defs/Waypoint"
+      },
+      "maxItems": 128,
+      "title": "Waypoints",
+      "type": "array"
+    },
+    "limits": {
+      "$ref": "#/$defs/MotionLimits"
+    },
+    "expires_at": {
+      "minLength": 1,
+      "title": "Expires At",
+      "type": "string"
     }
   },
   "required": [
@@ -142,7 +250,13 @@
     "target_sha256",
     "assumptions_sha256",
     "allowed_object_ids",
-    "actions"
+    "actions",
+    "robot_model_id",
+    "calibration_id",
+    "tool_frame",
+    "waypoints",
+    "limits",
+    "expires_at"
   ],
   "title": "AlgorithmPlan",
   "type": "object"

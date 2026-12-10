@@ -4,8 +4,9 @@ import math
 
 from . import design_agent
 from .algorithm_experiment import package_design, reference_for, verify_experiment
-from .algorithm_sim import (AlgorithmServices, AlgorithmOptions, AlgorithmPlan, SOURCE, SCHEMA,
-                            POSITION_LIMIT, ANGLE_LIMIT, poses, angle_delta, evaluate)
+from .adapters import command_action
+from .algorithm_sim import (AlgorithmServices, AlgorithmOptions, SOURCE, SCHEMA,
+                            POSITION_LIMIT, ANGLE_LIMIT, poses, evaluate, complete_plan)
 from .experiments import load_experiment
 from .agent_decisions import AgentDecisionGateway, EXTERNAL_MODEL
 from .gateway import ModelGateway, CandidateFormatError, RetryableGatewayError
@@ -80,6 +81,20 @@ class AgentAlgorithmServices(AlgorithmServices):
         return {"intent":{"summary":state["request"], "source":state.get("provider", "openai"), "requirements":intent["requirements"]},
                 "algorithm_intent":intent, "algorithm_decisions":[decision]}
 
+    def verify_unknown(self, state):
+        receipt = state.get("result") or {}
+        if receipt.get("status") != "unknown" or receipt.get("motions_sent") not in (0, None):
+            self.fail("VERIFY_REQUIRES_UNKNOWN", "verify does not authorize motion")
+        return {
+            "operation": "verify",
+            "advisory_only": True,
+            "lock_cleared": False,
+            "resend_authorized": False,
+            "receipt_replaced": False,
+            "motions_sent": 0,
+            "physical_verified": False,
+        }
+
     def local_repair(self, node, state, path, attempt, expected):
         code = "ALGORITHM_POSITION_MISMATCH" if expected == "translate" else "ALGORITHM_OPTICAL_MISMATCH"
         diagnostic = next((f for f in reversed(state.get("feedback", []))
@@ -94,6 +109,9 @@ class AgentAlgorithmServices(AlgorithmServices):
         decision = self.record(node,state,path,attempt,result["operation"],result["reason"],
                                [result["object_id"]] if result["object_id"] else [],
                                {"proposal":result,"design_changed":False})
+        if result["operation"] == "verify":
+            evidence = self.verify_unknown(state)
+            self.fail("VERIFY_ADVISORY", "A verify result is advisory and does not authorize motion.", details=evidence)
         if result["operation"] == "stop":
             self.fail("AGENT_RECOVERY_STOPPED", result["reason"])
         if result["operation"] != expected or result["object_id"] != ids[0]:
@@ -278,17 +296,13 @@ class AgentAlgorithmServices(AlgorithmServices):
         movable = {c["object_id"] for c in state["layout"]["components"] if c["movable"]}
         if not set(ids) <= movable or (not assembly and len(ids) != 1):
             self.fail("REPAIR_SCOPE_UNPROVEN", "The plan exceeds the validated movable range.")
-        actions = [{"object_id":oid,"operation":operation,
-                    "delta_position_m":[float(t-c) if operation in {"translate","place"} else 0.
-                                        for t,c in zip(target[oid]["position_m"],current[oid]["position_m"])],
-                    "delta_yaw_rad":angle_delta(target[oid]["yaw_rad"],current[oid]["yaw_rad"])
-                                    if operation in {"align","place"} else 0.} for oid in ids]
-        plan = AlgorithmPlan.model_validate({"schema_version":SCHEMA,"source":SOURCE,
+        actions = [command_action(oid, operation, current[oid], target[oid]) for oid in ids]
+        plan = complete_plan({"schema_version":SCHEMA,"source":SOURCE,
             "scene_revision":state["scene"]["scene_revision"],"frame_id":"optical_table","position_unit":"m","angle_unit":"rad",
             "world_revision":world["revision"],"current_sha256":digest(encode(current)),
             "target_sha256":digest(encode(state["layout"])),"assumptions_sha256":digest(encode(state["algorithm_options"])),
             "experiment_sha256":state["algorithm_experiment"]["contract_sha256"],"phase":"assembly" if assembly else "repair",
-            "allowed_object_ids":ids,"actions":actions}).model_dump()
+            "allowed_object_ids":ids,"actions":actions}, current)
         decision = self.record("controller",state,path,attempt,"initial_assembly" if assembly else operation,reason,ids,
             {"actions":actions,"preserved_object_ids":[k for k in current if k not in ids],"design_changed":False},source)
         if self.injected(state,"controller",attempt):

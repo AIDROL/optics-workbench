@@ -30,7 +30,7 @@ These two MUST be decided by a context that sees only the `get_pending_decision`
 
 ## Other statuses
 - `interrupted`: call `get_execution_status(run_id)` (optics-evidence) first and follow `optics-run-operator` step 3. `unknown` means stop and use `optics-execution-unknown`; never retry an execution whose result is unknown.
-- `awaiting_review`: STOP. Report `plan_sha256` from `get_run`. A human approves in the web panel. No tool can approve and you must not try.
+- `awaiting_review`: STOP. Report `plan_sha256` from `get_run`. No tool can approve a review and you must not try.
 - `paused` or `stopped`: report it; resume only if the user asks (`continue_run` on `paused`).
 - `failed`: hand to `optics-failure-triage` with the run_id.
 - DECISION_STALE from `submit_decision`: the request you answered is not the current one; call `get_pending_decision` again and answer that.
@@ -45,7 +45,6 @@ Call `get_acceptance_summary(run_id)` and `verify_run_artifacts(run_id)` and rep
 - `execution_limits`: the limits used and whether `equals_defaults`.
 - `optical_tests.largest_tolerance_relative_to_expected` (the widest test tolerance relative to its expected value).
 - `rerouted_by_router` and the final `raw_status`; a reroute is not a recovery.
-- Optional, only for a finished run and only if `tools/visualize_run/render_run.py` and `tools/visualize_run/.venv` exist: render it with `tools/visualize_run/.venv/bin/python tools/visualize_run/render_run.py --run-dir handover-review/sanitized/optics-mechanical-ai-handoff/optics-langgraph/data-mcp/runs/<run_id> --out demo-output/<run_id>.mp4` and tell the user the file path, stating it is a kinematic visualization of the recorded poses, not a physics simulation (read-only on the run; not evidence).
 
 ## Hard rules
 - Never write or edit any file under a data directory (`data/`, `data-mcp/`) or any run file. Answer only through `submit_decision`.

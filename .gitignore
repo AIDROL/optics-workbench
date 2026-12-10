@@ -1,8 +1,7 @@
 .DS_Store
 
-# Local run output and the visualizer environment.
+# Local run output.
 demo-output/
-tools/visualize_run/.venv/
 
 # Machine-local Codex config. It contains absolute paths for this checkout.
 # Regenerate with: tools/print-codex-config.sh > .codex/config.toml
@@ -22,6 +21,7 @@ handover-review/supplement/
 **/config/local.json
 **/data/
 **/data-mcp/
+**/harness-runs/
 **/*.egg-info/
 **/.pytest_cache/
 .DS_Store

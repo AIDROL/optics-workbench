@@ -12,7 +12,7 @@ B. Order for reading the code (paths are inside optics-langgraph)
 5 optics_graph/design_agent.py: Repair output shape and the repair() prompt. gateway.py: model requests and recovery.
 6 optics_graph/team_artifacts.py: JSON, ZIP, and hashes. sim_io.py: strict reads.
 7 optics_graph/team_services.py: reference for the existing file-job adapter. It does not mean the algorithm branch already uses one HTTP Job API.
-8 optics_graph/panel.html: graph, feedback, rounds, and the English display.
+8 optics_graph/mcp_evidence.py and mcp_runs.py: the stdio MCP servers. There is no browser page.
 
 C. The data boundary that is real today
 Vision: algorithm_state.current → prob, including schema_version=algorithm-observation/v1, source=algorithm_v1, camera_measured=false, frame_id, world_revision, and observations. This is algorithm state, not a calibrated camera result.

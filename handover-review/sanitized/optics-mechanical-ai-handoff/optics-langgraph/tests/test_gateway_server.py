@@ -129,7 +129,7 @@ def test_local_api_guard_and_run_status(tmp_path,monkeypatch):
     app=server.create_app(runtime)
     with TestClient(app) as c:
         assert c.get('/healthz').json()['real_motion_enabled'] is False
-        assert 'API key' in c.get('/').text
+        assert c.get('/').status_code == 404  # no browser page
         assert c.post('/api/runs',json={}).status_code==403
         assert c.post('/api/runs',json={},headers={'X-Optics-Local':'1','Origin':'https://evil.example'}).status_code==403
         settings=c.get('/api/settings').json()

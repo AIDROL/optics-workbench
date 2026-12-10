@@ -5,13 +5,14 @@ real model decisions while this adapter implements execution. The existing team
 graph owns routing, retries and journals; this adapter only implements its ports.
 """
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import math
 import re
 from typing import Literal
 from zipfile import ZipFile, ZIP_DEFLATED
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .algorithm_experiment import DESIGN_SOURCES, build_experiment, verify_experiment, verify_target
 from .sim_io import decode_json, read_bytes, read_json
@@ -21,6 +22,21 @@ SOURCE = "algorithm_v1"
 SCHEMA = "algorithm-rosi/v1"
 POSITION_LIMIT = .001
 ANGLE_LIMIT = math.radians(.5)
+ROBOT_MODEL_ID = "sim-arm-2dof"
+CALIBRATION_ID = "sim-calib-identity"
+TOOL_FRAME = "flange"
+VELOCITY_CAP_M_S = 1.0
+ACCEL_CAP_M_S2 = 5.0
+FORCE_CAP_N = 50.0
+TORQUE_CAP_NM = 10.0
+WAYPOINT_LIMIT = 128
+
+
+class PlanRejected(ValueError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
 # Providers whose in-graph decisions come from a model-style answerer (OpenAI, or the MCP client).
 MODEL_PROVIDERS = {"openai", "agent"}
 
@@ -40,6 +56,23 @@ class Action(BaseModel):
     operation: Literal["translate", "align", "place"]
     delta_position_m: list[float] = Field(min_length=3, max_length=3)
     delta_yaw_rad: float
+    delta_pitch_rad: float = 0.0
+
+
+class Waypoint(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    object_id: str = Field(min_length=1)
+    position_m: list[float] = Field(min_length=3, max_length=3)
+    yaw_rad: float
+    pitch_rad: float = 0.0
+
+
+class MotionLimits(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    velocity_m_s: float = Field(gt=0, le=VELOCITY_CAP_M_S)
+    acceleration_m_s2: float = Field(gt=0, le=ACCEL_CAP_M_S2)
+    force_n: float = Field(gt=0, le=FORCE_CAP_N)
+    torque_nm: float = Field(gt=0, le=TORQUE_CAP_NM)
 
 
 class AlgorithmPlan(BaseModel):
@@ -58,12 +91,31 @@ class AlgorithmPlan(BaseModel):
     phase: Literal["repair", "assembly"] = "repair"
     allowed_object_ids: list[str] = Field(max_length=128)
     actions: list[Action] = Field(max_length=128)
+    robot_model_id: str = Field(min_length=1)
+    calibration_id: str = Field(min_length=1)
+    tool_frame: str = Field(min_length=1)
+    waypoints: list[Waypoint] = Field(max_length=WAYPOINT_LIMIT)
+    limits: MotionLimits
+    expires_at: str = Field(min_length=1)
+
+
+def _pitch_rad(pose):
+    if "pitch_rad" not in pose:
+        return 0.0
+    return float(pose["pitch_rad"])
+
+
+def _quaternion_pitch(orientation):
+    x, y, z, w = orientation
+    sine = 2 * (w * y - z * x)
+    return math.asin(max(-1.0, min(1.0, sine)))
 
 
 def poses(layout):
     return {c["object_id"]: {"position_m":deepcopy(c["target_pose"]["position_m"]),
                               "yaw_rad":2*math.atan2(c["target_pose"]["orientation_xyzw"][2],
-                                                    c["target_pose"]["orientation_xyzw"][3])}
+                                                    c["target_pose"]["orientation_xyzw"][3]),
+                              "pitch_rad":_quaternion_pitch(c["target_pose"]["orientation_xyzw"])}
             for c in layout["components"]}
 
 
@@ -75,22 +127,142 @@ def evaluate(current, target, limits=None):
     limits = limits or {"position_m":POSITION_LIMIT,"angle_rad":ANGLE_LIMIT}
     if set(current) != set(target):
         raise ValueError("The simulated bench component set changed")
-    for pose in current.values():
-        if (set(pose) != {"position_m", "yaw_rad"} or len(pose["position_m"]) != 3
+    for pose in list(current.values()) + list(target.values()):
+        keys = set(pose)
+        if (not {"position_m", "yaw_rad"} <= keys <= {"position_m", "yaw_rad", "pitch_rad"}
+                or len(pose["position_m"]) != 3
                 or any(type(v) not in (int, float) or not math.isfinite(v)
-                       for v in [*pose["position_m"], pose["yaw_rad"]])):
+                       for v in [*pose["position_m"], pose["yaw_rad"], _pitch_rad(pose)])):
             raise ValueError("The simulated pose format is invalid")
     position = {k:math.dist(current[k]["position_m"], target[k]["position_m"]) for k in target}
-    angle = {k:abs(angle_delta(current[k]["yaw_rad"], target[k]["yaw_rad"])) for k in target}
+    angle = {k:max(abs(angle_delta(current[k]["yaw_rad"], target[k]["yaw_rad"])),
+                   abs(angle_delta(_pitch_rad(current[k]), _pitch_rad(target[k])))) for k in target}
     return {"position_errors_m":position, "angle_errors_rad":angle,
             "mechanical_passed":all(v <= limits["position_m"] for v in position.values()),
             "optical_passed":all(v <= limits["angle_rad"] for v in angle.values()),
             "limits":deepcopy(limits)}
 
 
+def default_motion_limits():
+    return {"velocity_m_s": 0.05, "acceleration_m_s2": 0.2, "force_n": 10.0, "torque_nm": 1.0}
+
+
+def default_expiry(now=None):
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return (moment.astimezone(timezone.utc) + timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def hardware_contract(actions, current, *, now=None):
+    waypoints = []
+    for action in actions:
+        pose = current[action["object_id"]]
+        waypoints.append({
+            "object_id": action["object_id"],
+            "position_m": [float(left) + float(right) for left, right in zip(pose["position_m"], action["delta_position_m"])],
+            "yaw_rad": float(pose["yaw_rad"]) + float(action["delta_yaw_rad"]),
+            "pitch_rad": float(_pitch_rad(pose) + action.get("delta_pitch_rad", 0.0)),
+        })
+    return {
+        "robot_model_id": ROBOT_MODEL_ID,
+        "calibration_id": CALIBRATION_ID,
+        "tool_frame": TOOL_FRAME,
+        "waypoints": waypoints,
+        "limits": default_motion_limits(),
+        "expires_at": default_expiry(now),
+    }
+
+
+def complete_plan(plan, current, *, now=None):
+    document = dict(plan)
+    document.update(hardware_contract(document.get("actions") or [], current, now=now))
+    return AlgorithmPlan.model_validate(document).model_dump()
+
+
+def _walk_numbers(value):
+    if isinstance(value, bool):
+        return
+    if isinstance(value, float) and not math.isfinite(value):
+        raise PlanRejected("NON_FINITE", "plan contains a non-finite number")
+    if isinstance(value, dict):
+        for item in value.values():
+            _walk_numbers(item)
+    elif isinstance(value, list):
+        for item in value:
+            _walk_numbers(item)
+
+
+def _reject_limits(limits):
+    caps = {
+        "velocity_m_s": VELOCITY_CAP_M_S,
+        "acceleration_m_s2": ACCEL_CAP_M_S2,
+        "force_n": FORCE_CAP_N,
+        "torque_nm": TORQUE_CAP_NM,
+    }
+    if not isinstance(limits, dict):
+        raise PlanRejected("LIMITS_REJECTED", "limits must be an object")
+    for key, cap in caps.items():
+        value = limits.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise PlanRejected("LIMITS_REJECTED", f"{key} is not a finite positive bound")
+        if not 0 < float(value) <= cap:
+            raise PlanRejected("LIMITS_REJECTED", f"{key} is outside the dry-run bound")
+
+
+def _parse_expiry(text):
+    if not isinstance(text, str):
+        raise PlanRejected("PLAN_SCHEMA_REJECTED", "expires_at must be a UTC timestamp")
+    try:
+        moment = datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise PlanRejected("PLAN_SCHEMA_REJECTED", "expires_at must be ISO-8601 UTC") from exc
+    return moment
+
+
+def parse_plan(document, *, now=None):
+    if not isinstance(document, dict):
+        raise PlanRejected("PLAN_SCHEMA_REJECTED", "plan must be an object")
+    _walk_numbers(document)
+    if document.get("schema_version") != SCHEMA:
+        raise PlanRejected("SCHEMA_MISMATCH", "schema_version does not match algorithm-rosi/v1")
+    if document.get("frame_id") != "optical_table":
+        raise PlanRejected("FRAME_MISMATCH", "frame_id does not match optical_table")
+    for key, expected, code in (
+            ("robot_model_id", ROBOT_MODEL_ID, "ROBOT_MODEL_MISMATCH"),
+            ("calibration_id", CALIBRATION_ID, "CALIBRATION_MISMATCH"),
+            ("tool_frame", TOOL_FRAME, "TOOL_FRAME_MISMATCH")):
+        if key in document and document[key] != expected:
+            raise PlanRejected(code, f"{key} does not match the bound dry-run service")
+    if "limits" in document:
+        _reject_limits(document["limits"])
+    try:
+        plan = AlgorithmPlan.model_validate(document).model_dump()
+    except ValidationError as exc:
+        raise PlanRejected("PLAN_SCHEMA_REJECTED", "AlgorithmPlan schema rejected") from exc
+    expiry = _parse_expiry(plan["expires_at"])
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    if moment.astimezone(timezone.utc) > expiry:
+        raise PlanRejected("PLAN_EXPIRED", "plan expires_at is in the past")
+    actions = plan["actions"]
+    waypoints = plan["waypoints"]
+    if len(waypoints) != len(actions) or any(
+            waypoint["object_id"] != action["object_id"] for waypoint, action in zip(waypoints, actions)):
+        raise PlanRejected("WAYPOINTS_MISMATCH", "waypoints must follow the actions in length and object_id order")
+    return plan
+
+
 class AlgorithmServices:
-    def __init__(self, root, error_type):
+    def __init__(self, root, error_type, observer=None, planner=None, simulator=None, executor=None):
+        from .adapters import DryRunExecutor, LegacyBenchObserver, LegacyBenchSimulator, LegacyMotionPlanner
+
         self.root, self.Error = root, error_type
+        self.observer = observer or LegacyBenchObserver()
+        self.planner = planner or LegacyMotionPlanner()
+        self.simulator = simulator or LegacyBenchSimulator()
+        self.executor = executor or DryRunExecutor()
 
     def fail(self, code, message, target=None, details=None):
         raise self.Error(code, message, target, details)
@@ -127,10 +299,7 @@ class AlgorithmServices:
                 "local_registered_request":experiment["source"] == "registered_reference"}
 
     def vision(self, state, path, attempt):
-        observation = {"schema_version":"algorithm-observation/v1", "source":SOURCE,
-                       "frame_id":"optical_table", "world_revision":state["algorithm_state"]["revision"],
-                       "observations":deepcopy(state["algorithm_state"]["current"]),
-                       "camera_measured":False}
+        observation = self.observer.observe(state["algorithm_state"])
         atomic(path/"prob0.json", encode(observation))
         if self.injected(state, "vision", attempt):
             self.fail("SYNTHETIC_OBSERVATION_MISSING", "Test case: the observation record is missing. Return to input and acquire the simulated observation again.", "input")
@@ -212,24 +381,21 @@ class AlgorithmServices:
         if part:
             if not any(c["object_id"] == part and c["movable"] for c in state["layout"]["components"]):
                 self.fail("ALGORITHM_FIXED_OBJECT", "The fault target is a fixed component and cannot be moved.")
-            actions = [{"object_id":part, "operation":operation,
-                        "delta_position_m":[float(t-c) if operation == "translate" else 0.
-                                            for t,c in zip(target[part]["position_m"], current[part]["position_m"])],
-                        "delta_yaw_rad":angle_delta(target[part]["yaw_rad"], current[part]["yaw_rad"]) if operation == "align" else 0.}]
-        plan = {"schema_version":SCHEMA, "source":SOURCE, "scene_revision":state["scene"]["scene_revision"],
+            actions = [self.planner.command(part, operation, current[part], target[part])]
+        plan = complete_plan({"schema_version":SCHEMA, "source":SOURCE, "scene_revision":state["scene"]["scene_revision"],
                 "frame_id":"optical_table", "position_unit":"m", "angle_unit":"rad",
                 "world_revision":world["revision"], "current_sha256":digest(encode(current)),
                 "target_sha256":digest(encode(state["layout"])),
                 "assumptions_sha256":digest(encode(state["algorithm_options"])),
                 "experiment_sha256":(state.get("algorithm_experiment") or {}).get("contract_sha256"),
-                "allowed_object_ids":[part] if part else [], "actions":actions}
+                "allowed_object_ids":[part] if part else [], "actions":actions}, current)
         decision = self.decision("controller", state, path, attempt,
             "correct_position" if part and operation == "translate" else "apply_alignment" if part else "verify_only", part,
             "Plan a single-component action from the difference between this round's simulated observation and the target. Leave the other components and the acceptance tolerance unchanged." if part else "The current position is within tolerance. Run a read-only check.",
             {"actions":actions, "preserved_object_ids":[k for k in current if k != part]})
         if self.injected(state, "controller", attempt):
             self.fail("ALGORITHM_PLAN_FORMAT", "Test case: the plan units are invalid. Return to Controller and recompute.", "controller")
-        raw = encode(AlgorithmPlan.model_validate(plan).model_dump())
+        raw = encode(plan)
         atomic(path/"plan.json", raw)
         atomic(path/"plan.sha256", digest(raw).encode())
         return {"plan":plan, "plan_path":str((path/"plan.json").relative_to(self.root)),
@@ -251,7 +417,7 @@ class AlgorithmServices:
         raw = read_bytes(self.root/state["plan_path"])
         if digest(raw) != state["plan_sha256"]:
             raise ValueError("Plan bytes do not match the recorded hash.")
-        plan = AlgorithmPlan.model_validate(decode_json(raw.decode())).model_dump()
+        plan = parse_plan(decode_json(raw.decode()))
         movable = [c["object_id"] for c in state["layout"]["components"] if c["movable"]]
         if plan["phase"] == "assembly":
             if (state.get("provider") not in MODEL_PROVIDERS or plan["world_revision"] != 0
@@ -298,25 +464,22 @@ class AlgorithmServices:
                 if part not in before:
                     raise ValueError("The plan references an unknown component")
                 delta, yaw = action["delta_position_m"], action["delta_yaw_rad"]
+                pitch = action.get("delta_pitch_rad", 0.0)
                 expected = [t-c for t,c in zip(target[part]["position_m"], before[part]["position_m"])]
+                expected_pitch = angle_delta(_pitch_rad(target[part]), _pitch_rad(before[part]))
                 if action["operation"] == "place":
                     if (plan["phase"] != "assembly" or any(abs(a-b)>1e-12 for a,b in zip(delta,expected))
-                            or abs(yaw-angle_delta(target[part]["yaw_rad"],before[part]["yaw_rad"]))>1e-12):
+                            or abs(yaw-angle_delta(target[part]["yaw_rad"],before[part]["yaw_rad"]))>1e-12
+                            or abs(pitch-expected_pitch)>1e-12):
                         raise ValueError("The initial assembly does not match the agent target")
-                    world["current"][part] = {"position_m":[c+d for c,d in zip(before[part]["position_m"],delta)],
-                                              "yaw_rad":before[part]["yaw_rad"]+yaw}
-                    if part == world["seeded_object_id"]:
-                        world["current"][part]["position_m"][0] += state["algorithm_options"]["initial_position_error_m"]
-                        world["current"][part]["yaw_rad"] += state["algorithm_options"]["initial_angle_error_rad"]
-                    continue
-                if action["operation"] == "translate":
-                    if any(abs(a-b)>1e-12 for a,b in zip(delta, expected)) or yaw != 0.:
+                elif action["operation"] == "translate":
+                    if any(abs(a-b)>1e-12 for a,b in zip(delta, expected)) or yaw != 0. or pitch != 0.:
                         raise ValueError("The translation proposal does not match the current error")
-                elif any(delta) or abs(yaw-angle_delta(target[part]["yaw_rad"],before[part]["yaw_rad"]))>1e-12:
+                elif any(delta) or abs(yaw-angle_delta(target[part]["yaw_rad"],before[part]["yaw_rad"]))>1e-12 or abs(pitch-expected_pitch)>1e-12:
                     raise ValueError("The yaw proposal does not match the current error")
-                world["current"][part]["position_m"] = [c+state["algorithm_options"]["position_response"]*d
-                                                        for c,d in zip(before[part]["position_m"], delta)]
-                world["current"][part]["yaw_rad"] += state["algorithm_options"]["angle_response"]*yaw
+                self.simulator.apply(
+                    world["current"][part], action, state["algorithm_options"],
+                    part == world["seeded_object_id"])
             world["revision"] += 1
             result = {"source":SOURCE, "physical_verified":False, "attempt":attempt, "before":before, "after":world["current"],
                       "moved_ids":[a["object_id"] for a in plan["actions"]],
@@ -336,9 +499,7 @@ class AlgorithmServices:
                 archive.writestr(name, blob)
         archive_data = buffer.getvalue()
         atomic(path/"artifact.zip", archive_data)
-        observation = {"schema_version":"algorithm-observation/v1", "source":SOURCE,
-                       "camera_measured":False, "frame_id":"optical_table", "world_revision":world["revision"],
-                       "observations":deepcopy(world["current"])}
+        observation = self.observer.observe(world)
         return {"algorithm_state":world, "algorithm_result":result, "prob":observation,
                 "algorithm_history":[] if reused else [deepcopy(result)],
                 "artifact_path":str((path/"artifact.zip").relative_to(self.root)),
@@ -376,17 +537,9 @@ class AlgorithmServices:
             raise ValueError("The simulation result does not match the bench at the start of the plan")
         recomputed = deepcopy(result["before"])
         for action in plan["actions"]:
-            pose = recomputed[action["object_id"]]
-            if action["operation"] == "place":
-                pose["position_m"] = [c+d for c,d in zip(pose["position_m"],action["delta_position_m"])]
-                pose["yaw_rad"] += action["delta_yaw_rad"]
-                if action["object_id"] == state["algorithm_state"]["seeded_object_id"]:
-                    pose["position_m"][0] += state["algorithm_options"]["initial_position_error_m"]
-                    pose["yaw_rad"] += state["algorithm_options"]["initial_angle_error_rad"]
-                continue
-            pose["position_m"] = [c+state["algorithm_options"]["position_response"]*d
-                                  for c,d in zip(pose["position_m"], action["delta_position_m"])]
-            pose["yaw_rad"] += state["algorithm_options"]["angle_response"]*action["delta_yaw_rad"]
+            self.simulator.apply(
+                recomputed[action["object_id"]], action, state["algorithm_options"],
+                action["object_id"] == state["algorithm_state"]["seeded_object_id"])
         if recomputed != result["after"]:
             raise ValueError("The simulated bench does not follow this round's command and response rules")
         checks = evaluate(result["after"], poses(state["layout"]),(state.get("algorithm_experiment") or {}).get("execution_limits"))
@@ -461,9 +614,8 @@ class AlgorithmServices:
                 or verification.get("artifact_sha256") != state["artifact_sha256"]
                 or self.injected(state, "execution", attempt) and state.get("team_fault") != "matrix"):
             self.fail("ALGORITHM_HANDOFF_REJECTED", "The executor dry-run refused the handoff: acceptance or file binding does not match.")
-        receipt = {"source":SOURCE, "status":"accepted_dry_run", "motions_sent":0,
-                   "physical_verified":False, "plan_hash":digest(raw),
-                   "artifact_sha256":state["artifact_sha256"], "checks":verification["checks"]}
+        receipt = self.executor.receipt(
+            plan_hash=digest(raw), artifact_sha256=state["artifact_sha256"], checks=verification["checks"])
         atomic(path/"plan.json", raw)
         atomic(path/"execution_receipt.json", encode(receipt))
         return {"result":receipt}
