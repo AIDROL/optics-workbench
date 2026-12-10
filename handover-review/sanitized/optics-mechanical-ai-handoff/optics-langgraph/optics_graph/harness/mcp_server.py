@@ -75,6 +75,11 @@ def register_tools(mcp: FastMCP, gateway: Gateway) -> FastMCP:
         return gateway.arm_execute(run_id, plan_sha256, artifact_sha256, human_approval_token, simulate_unknown)
 
     @mcp.tool()
+    def arm_verify_unknown(run_id: str, camera: str = "synthetic_table") -> dict:
+        """Read-only check after an unknown receipt. Does not clear HARD_LOCKED, replace the receipt, or resend motion."""
+        return gateway.arm_verify_unknown(run_id, camera)
+
+    @mcp.tool()
     def finish_run(run_id: str, artifact_sha256: str, summary: str = "") -> dict:
         """Independent verdict. The summary is ignored. physical_verified is false."""
         return gateway.finish_run(run_id, artifact_sha256, summary)

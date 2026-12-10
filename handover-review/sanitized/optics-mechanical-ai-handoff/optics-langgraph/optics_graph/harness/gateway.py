@@ -9,6 +9,7 @@ from __future__ import annotations
 import hmac
 import secrets
 import shutil
+from copy import deepcopy
 import threading
 import time
 from io import BytesIO
@@ -81,12 +82,17 @@ class Gateway:
             "run_id": run_id, "plan_sha256": plan_sha256, "artifact_sha256": artifact_sha256, "summary": summary,
         }, lambda holder: self._arm_request_approval(holder, run_id, plan_sha256, artifact_sha256, summary))
 
-    def arm_execute(self, run_id, plan_sha256, artifact_sha256, human_approval_token, simulate_unknown=False):
+    def arm_execute(self, run_id, plan_sha256, artifact_sha256, human_approval_token, simulate_unknown=False,
+                    hidden_outcome=None):
         return self._call("arm_execute", {
             "run_id": run_id, "plan_sha256": plan_sha256, "artifact_sha256": artifact_sha256,
             "human_approval_token": human_approval_token, "simulate_unknown": simulate_unknown,
         }, lambda holder: self._arm_execute(
-            holder, run_id, plan_sha256, artifact_sha256, human_approval_token, simulate_unknown))
+            holder, run_id, plan_sha256, artifact_sha256, human_approval_token, simulate_unknown, hidden_outcome))
+
+    def arm_verify_unknown(self, run_id, camera="synthetic_table"):
+        return self._call("arm_verify_unknown", {"run_id": run_id, "camera": camera},
+                          lambda holder: self._arm_verify_unknown(holder, run_id, camera))
 
     def finish_run(self, run_id, artifact_sha256, summary=""):
         return self._call("finish_run", {
@@ -171,6 +177,88 @@ class Gateway:
         self._raise(state, "ALGORITHM_EXECUTION_UNKNOWN",
                     "Execution status is unknown. The run is HARD_LOCKED and cannot be retried.",
                     lock="HARD_LOCKED", status="locked_failed")
+
+    def _plan_actions(self, state, run_dir, plan_sha):
+        raw = self._plan_bytes(state, run_dir, plan_sha)
+        try:
+            plan = decode_json(raw.decode())
+        except ValueError as exc:
+            self._raise(state, "PLAN_REJECTED", str(exc))
+        actions = plan.get("actions") if isinstance(plan, dict) else None
+        if not isinstance(actions, list):
+            self._raise(state, "PLAN_REJECTED", "plan actions are missing")
+        return actions
+
+    def _readout_certificate(self, state, run_dir, plan_sha):
+        actions = self._plan_actions(state, run_dir, plan_sha)
+        pre = self._bind(state, tools.observation_of, state["world"], "beam_cam", None)
+        return tools.readout_certificate(
+            state["world"], actions, plan_sha256=plan_sha, pre_obs_sha256=digest(encode(pre)),
+            calibration_id=pre["calibration_id"], camera="beam_cam")
+
+    def _conceal_plant(self, state, run_dir, plan_sha, outcome):
+        if outcome not in ("applied", "not_applied", "partial", "late_start", "noisy"):
+            self._raise(state, "JSON_REJECTED", "hidden outcome is not a simulated plant result")
+        actions = self._plan_actions(state, run_dir, plan_sha)
+        world = state["world"]
+        if not isinstance(world.get("bench_truth"), dict):
+            world["bench_truth"] = deepcopy(world["current"])
+        if not isinstance(world.get("predicted"), dict):
+            world["predicted"] = deepcopy(world["current"])
+        scale = {"applied": 1.0, "late_start": 1.0, "partial": 0.5}.get(outcome, 0.0)
+        if scale:
+            tools.apply_command_to_plant(world["bench_truth"], actions, scale)
+        if outcome == "late_start":
+            world["motion_state"] = "moving"
+        elif outcome == "noisy" and actions:
+            world["sensor_bias_m"] = [0.5 * float(item) for item in actions[0]["delta_position_m"]]
+            world["sensor_bias_yaw_rad"] = 0.5 * max(abs(float(action.get("delta_yaw_rad", 0.0))) for action in actions)
+            world["motion_state"] = "idle"
+        else:
+            world["motion_state"] = "idle"
+
+    def _arm_verify_unknown(self, holder, run_id, camera):
+        run_dir, state = self._open(holder, run_id)
+        receipt = state.get("execution_receipt") or {}
+        if receipt.get("status") != "unknown" or state.get("lock") != "HARD_LOCKED":
+            self._raise(state, "VERIFY_REQUIRES_UNKNOWN",
+                        "verify is only available for a HARD_LOCKED unknown receipt")
+        certificate = state.get("readout_cert") or {}
+        if certificate.get("plan_sha256") != receipt.get("plan_hash"):
+            self._raise(state, "VERIFY_REQUIRES_UNKNOWN",
+                        "no pre-dispatch readout certificate is bound to this plan")
+        frozen_receipt = dict(receipt)
+        frozen_lock = state.get("lock")
+        frozen_motions = state.get("motions_sent")
+        actions = self._plan_actions(state, run_dir, receipt["plan_hash"])
+        nominal = state["world"].get("predicted") or state["world"]["current"]
+        moved = deepcopy(nominal)
+        tools.apply_command_to_plant(moved, actions, 1.0)
+        camera_id = self._bind(state, tools.resolve_camera, camera)
+        held = tools.observation_of(tools.plant_world(nominal, nominal), camera_id, "unknown")
+        applied = tools.observation_of(tools.plant_world(moved, nominal), camera_id, "unknown")
+        observed = self._bind(state, tools.observation_of, state["world"], camera, "unknown")
+        verdict = tools.classify_readback(
+            observed, applied, held,
+            motion_state=state["world"].get("motion_state", "idle"),
+            receipt_unresolvable=bool(certificate.get("receipt_unresolvable")),
+        )
+        if (state.get("execution_receipt") != frozen_receipt or state.get("lock") != frozen_lock
+                or state.get("motions_sent") != frozen_motions):
+            self._raise(state, "VERIFY_MUTATED", "verify changed the receipt or the lock")
+        return {
+            "ok": True,
+            "verdict": verdict,
+            "advisory_only": True,
+            "lock_cleared": False,
+            "resend_authorized": False,
+            "receipt_replaced": False,
+            "receipt_unresolvable": bool(certificate.get("receipt_unresolvable")),
+            "source": SOURCE,
+            "physical_verified": False,
+            "camera_measured": False,
+            "motions_sent": 0,
+        }
 
     # ---- run lifecycle ----------------------------------------------------------------
     def _run_init(self, holder, request, profile_id, algorithm_options, budgets):
@@ -476,7 +564,7 @@ class Gateway:
                 shutil.rmtree(staging)
             raise
         result = read_json(final / "simulation.json")
-        state["world"] = out["algorithm_state"]
+        state["world"] = tools.sync_known_plant(out["algorithm_state"])
         summary = self._sim_summary(result, artifact_sha, plan_sha256, replay=False)
         state["sims"][artifact_sha] = {
             "plan_sha256": plan_sha256,
@@ -560,14 +648,19 @@ class Gateway:
             self.ledger.write_json_new(path, request)
         state["approval_request_sha256"] = sha
         state["status"] = "awaiting_approval"
+        certificate = self._readout_certificate(state, run_dir, plan_sha256)
+        state["readout_cert"] = certificate
         return {
             "ok": True, "approval_request_id": sha, "status": "awaiting_approval",
             "plan_sha256": plan_sha256, "artifact_sha256": artifact_sha256,
             "uri": f"certs/approval-req-{sha}.json",
+            "receipt_unresolvable": certificate["receipt_unresolvable"],
+            "readout_snr": certificate["snr"],
             "source": SOURCE, "physical_verified": False, "camera_measured": False, "motions_sent": 0,
         }
 
-    def _arm_execute(self, holder, run_id, plan_sha256, artifact_sha256, human_approval_token, simulate_unknown):
+    def _arm_execute(self, holder, run_id, plan_sha256, artifact_sha256, human_approval_token, simulate_unknown,
+                     hidden_outcome=None):
         run_dir, state = self._open(holder, run_id)
         self._guard(state, "arm")
         self._require_passing_pair(state, run_dir, plan_sha256, artifact_sha256)
@@ -575,10 +668,13 @@ class Gateway:
             self._raise(state, "APPROVAL_TOKEN_REJECTED", "human_approval_token is missing")
         if type(simulate_unknown) is not bool:
             self._raise(state, "JSON_REJECTED", "simulate_unknown must be a boolean")
+        if hidden_outcome is not None and simulate_unknown is not True:
+            self._raise(state, "JSON_REJECTED", "hidden_outcome is only the concealed plant for an unknown receipt")
         approval = self._matching_approval(state, run_dir, human_approval_token, plan_sha256, artifact_sha256)
         if approval is None:
             self._raise(state, "APPROVAL_TOKEN_REJECTED", "human_approval_token does not match an operator signature")
         if simulate_unknown:
+            self._conceal_plant(state, run_dir, plan_sha256, hidden_outcome or "not_applied")
             self._lock_unknown(state, plan_sha256, artifact_sha256)
         previous = state.get("execution_receipt") or {}
         if (previous.get("status") == "accepted_dry_run" and previous.get("plan_hash") == plan_sha256

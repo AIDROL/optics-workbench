@@ -20,7 +20,7 @@ from .gateway import Gateway
 COMMANDS = (
     "run_init", "inventory_list", "bench_observe", "design_validate", "optics_test_eval",
     "motion_plan", "sim_execute", "evidence_read", "arm_request_approval", "arm_execute",
-    "finish_run", "operator-approve",
+    "arm_verify_unknown", "finish_run", "operator-approve",
 )
 
 

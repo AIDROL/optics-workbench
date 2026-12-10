@@ -81,6 +81,20 @@ class AgentAlgorithmServices(AlgorithmServices):
         return {"intent":{"summary":state["request"], "source":state.get("provider", "openai"), "requirements":intent["requirements"]},
                 "algorithm_intent":intent, "algorithm_decisions":[decision]}
 
+    def verify_unknown(self, state):
+        receipt = state.get("result") or {}
+        if receipt.get("status") != "unknown" or receipt.get("motions_sent") not in (0, None):
+            self.fail("VERIFY_REQUIRES_UNKNOWN", "verify does not authorize motion")
+        return {
+            "operation": "verify",
+            "advisory_only": True,
+            "lock_cleared": False,
+            "resend_authorized": False,
+            "receipt_replaced": False,
+            "motions_sent": 0,
+            "physical_verified": False,
+        }
+
     def local_repair(self, node, state, path, attempt, expected):
         code = "ALGORITHM_POSITION_MISMATCH" if expected == "translate" else "ALGORITHM_OPTICAL_MISMATCH"
         diagnostic = next((f for f in reversed(state.get("feedback", []))
@@ -95,6 +109,9 @@ class AgentAlgorithmServices(AlgorithmServices):
         decision = self.record(node,state,path,attempt,result["operation"],result["reason"],
                                [result["object_id"]] if result["object_id"] else [],
                                {"proposal":result,"design_changed":False})
+        if result["operation"] == "verify":
+            evidence = self.verify_unknown(state)
+            self.fail("VERIFY_ADVISORY", "A verify result is advisory and does not authorize motion.", details=evidence)
         if result["operation"] == "stop":
             self.fail("AGENT_RECOVERY_STOPPED", result["reason"])
         if result["operation"] != expected or result["object_id"] != ids[0]:

@@ -24,7 +24,8 @@ from optics_graph.team_artifacts import digest
 MICHELSON = "Assemble a 15-component complete Michelson interferometer."
 TOOLS = {
     "run_init", "inventory_list", "bench_observe", "design_validate", "optics_test_eval",
-    "motion_plan", "sim_execute", "evidence_read", "arm_request_approval", "arm_execute", "finish_run",
+    "motion_plan", "sim_execute", "evidence_read", "arm_request_approval", "arm_execute",
+    "arm_verify_unknown", "finish_run",
 }
 
 

@@ -24,5 +24,6 @@ Human approval, only after a passing artifact:
 - `arm_execute` accepts a token that `operator-approve` returns once. The ledger stores only a hash of that token. The command is operator-only and is not an MCP tool. Agents must never call it.
 - The only successful execution is `accepted_dry_run` with `motions_sent` 0.
 - `simulate_unknown`, or an unknown receipt, sets HARD_LOCKED and ALGORITHM_EXECUTION_UNKNOWN. Do not retry.
+- `arm_verify_unknown(run_id)` is allowed on that locked receipt. It is read-only. The result is advisory (`advisory_only`). `lock_cleared` stays false, `resend_authorized` stays false, and `receipt_replaced` stays false. A low `readout_snr` sets `receipt_unresolvable` and does not block a fine alignment by itself.
 
 Forbidden: loosening a tolerance, editing the ledger, self-approval, retrying a HARD_LOCKED run, and any claim that hardware moved.

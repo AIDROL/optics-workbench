@@ -187,10 +187,13 @@ def seed_world(layout: dict, options: dict) -> dict:
         current[part]["yaw_rad"] += options["initial_angle_error_rad"]
     return {
         "current": current,
+        "bench_truth": deepcopy(current),
+        "predicted": deepcopy(current),
         "initial": deepcopy(current),
         "revision": 0,
         "source": SOURCE,
         "seeded_object_id": part,
+        "motion_state": "idle",
     }
 
 
@@ -208,15 +211,36 @@ def _sensor_bias(world: dict) -> tuple[float, float, float]:
     return (bias[0], bias[1], bias[2])
 
 
+def sync_known_plant(world: dict) -> dict:
+    world["bench_truth"] = deepcopy(world["current"])
+    world["predicted"] = deepcopy(world["current"])
+    world["motion_state"] = "idle"
+    return world
+
+
+def _plant_poses(world: dict) -> dict:
+    plant = world.get("bench_truth")
+    if isinstance(plant, dict) and plant:
+        return plant
+    return world["current"]
+
+
+def _yaw_bias(world: dict) -> float:
+    raw = world.get("sensor_bias_yaw_rad", 0.0)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        raise HarnessError("OBSERVATION_REJECTED", "sensor_bias_yaw_rad must be finite")
+    return float(raw)
+
+
 def _estimated_poses(world: dict) -> list[dict]:
     bias = _sensor_bias(world)
+    yaw_bias = _yaw_bias(world)
     poses = []
-    for object_id in world["current"]:
-        pose = world["current"][object_id]
+    for object_id, pose in _plant_poses(world).items():
         poses.append({
             "object_id": object_id,
             "position_m": [float(pose["position_m"][i]) + bias[i] for i in range(3)],
-            "yaw_rad": float(pose["yaw_rad"]),
+            "yaw_rad": float(pose["yaw_rad"]) + yaw_bias,
             "pitch_rad": float(pose.get("pitch_rad", 0.0)),
             "position_cov_m2": SENSOR_POSITION_COV_M2,
             "angle_cov_rad2": SENSOR_ANGLE_COV_RAD2,
@@ -224,8 +248,19 @@ def _estimated_poses(world: dict) -> list[dict]:
     return poses
 
 
-def _spot_bundle(poses: list[dict]) -> dict:
-    layout = {
+def _pose_map(source: dict) -> dict:
+    return {
+        object_id: {
+            "position_m": [float(value) for value in pose["position_m"]],
+            "yaw_rad": float(pose["yaw_rad"]),
+            "pitch_rad": float(pose.get("pitch_rad", 0.0)),
+        }
+        for object_id, pose in source.items()
+    }
+
+
+def _spot_bundle(world: dict, poses: list[dict]) -> dict:
+    actual = {
         item["object_id"]: {
             "position_m": list(item["position_m"]),
             "yaw_rad": item["yaw_rad"],
@@ -233,7 +268,9 @@ def _spot_bundle(poses: list[dict]) -> dict:
         }
         for item in poses
     }
-    return render_beam(layout, layout, seed=0, jacobian_scale=1.0, housing_offset_m=(0.0, 0.0),
+    nominal_src = world.get("predicted")
+    nominal = _pose_map(nominal_src) if isinstance(nominal_src, dict) and nominal_src else actual
+    return render_beam(actual, nominal, seed=0, jacobian_scale=1.0, housing_offset_m=(0.0, 0.0),
                        pixel_m=0.0, noise_std_m=0.0)
 
 
@@ -247,7 +284,7 @@ def _motion_state(world: dict) -> str:
 def observation_of(world: dict, camera: str = "synthetic_table", receipt_status: str | None = None) -> dict:
     camera_id = resolve_camera(camera)
     poses = _estimated_poses(world)
-    beam = _spot_bundle(poses)
+    beam = _spot_bundle(world, poses)
     document = {
         "schema_version": OBSERVABLE_SCHEMA,
         "source": SOURCE,
@@ -265,6 +302,74 @@ def observation_of(world: dict, camera: str = "synthetic_table", receipt_status:
         return Observable.model_validate(document).model_dump()
     except ValidationError as exc:
         raise HarnessError("OBSERVATION_REJECTED", "Observable schema rejected", issues=_issues(exc)) from exc
+
+
+def plant_world(plant: dict, nominal: dict) -> dict:
+    return {
+        "current": nominal,
+        "bench_truth": plant,
+        "predicted": nominal,
+        "motion_state": "idle",
+        "revision": 0,
+    }
+
+
+def apply_command_to_plant(plant: dict, actions: list[dict], scale: float) -> None:
+    for action in actions:
+        pose = plant[action["object_id"]]
+        pose["position_m"] = [
+            float(left) + scale * float(right)
+            for left, right in zip(pose["position_m"], action["delta_position_m"])
+        ]
+        pose["yaw_rad"] = float(pose["yaw_rad"]) + scale * float(action.get("delta_yaw_rad", 0.0))
+        pitch = float(action.get("delta_pitch_rad", 0.0))
+        if "pitch_rad" in pose or pitch:
+            pose["pitch_rad"] = float(pose.get("pitch_rad", 0.0)) + scale * pitch
+
+
+def _centroid_separation(left: dict, right: dict) -> float:
+    distances = [
+        math.dist(a["centroid_m"], b["centroid_m"])
+        for a, b in zip(left["spot_planes"], right["spot_planes"])
+    ]
+    return max(distances) if distances else 0.0
+
+
+def readout_certificate(world, actions, *, plan_sha256, pre_obs_sha256, calibration_id, camera):
+    camera_id = resolve_camera(camera)
+    nominal = deepcopy(world.get("predicted") if isinstance(world.get("predicted"), dict) else _plant_poses(world))
+    held = observation_of(plant_world(nominal, nominal), camera_id)
+    moved = deepcopy(nominal)
+    apply_command_to_plant(moved, actions, 1.0)
+    applied = observation_of(plant_world(moved, nominal), camera_id)
+    sigma = math.sqrt(SENSOR_POSITION_COV_M2)
+    separation = _centroid_separation(held, applied)
+    snr = separation / sigma if sigma > 0 else 0.0
+    return {
+        "plan_sha256": plan_sha256,
+        "pre_obs_sha256": pre_obs_sha256,
+        "calibration_id": calibration_id,
+        "camera_id": camera_id,
+        "window_s": 0.2,
+        "snr": snr,
+        "k_sigma": 3.0,
+        "receipt_unresolvable": snr < 3.0,
+    }
+
+
+def classify_readback(observed, applied, held, *, motion_state, receipt_unresolvable):
+    if motion_state != "idle" or receipt_unresolvable:
+        return "partial_or_ambiguous"
+    gap = _centroid_separation(applied, held)
+    if gap <= 0:
+        return "partial_or_ambiguous"
+    toward_applied = _centroid_separation(observed, applied)
+    toward_held = _centroid_separation(observed, held)
+    if toward_applied < toward_held and toward_applied <= 0.25 * gap:
+        return "applied"
+    if toward_held < toward_applied and toward_held <= 0.25 * gap:
+        return "not_applied"
+    return "partial_or_ambiguous"
 
 
 def estimated_layout(world: dict, camera: str = "synthetic_table") -> dict:
